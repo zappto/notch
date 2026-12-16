@@ -1,0 +1,10 @@
+# Let the notch read the CPU package's energy counter without running as root.
+# Since CVE-2020-8694 Linux restricts /sys/class/powercap/*/energy_uj to root;
+# this makes those files world-readable (the side channel stays observable to
+# any local user, so install it only if you want the Power module).
+#
+# Install once:
+#   sudo install -m644 packaging/60-notch-powercap.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=powercap
+# Then restart notch as your own user; no sudo is needed to run it.
+SUBSYSTEM=="powercap", ACTION=="add|change", KERNEL=="intel-rapl:*", RUN+="/bin/chmod a+r /sys/class/powercap/%k/energy_uj"

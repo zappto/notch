@@ -1,0 +1,29 @@
+[package]
+name = "notch"
+description = "A living notch for niri: layer-shell surface, frame loop and services."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "notch"
+path = "src/main.rs"
+
+[dependencies]
+notch-diorama = { path = "../notch-diorama" }
+notch-core.workspace = true
+notch-ui.workspace = true
+notch-render.workspace = true
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"] }
+calloop = { version = "0.14", features = ["signals"] }
+wayland-client = "0.31"
+# GPU readings without spawning nvidia-smi (90 µs vs 20 ms, measured).
+nvml-wrapper = "0.13"
+# Album art: PNG and JPEG only, no other codecs.
+image = { version = "0.24", default-features = false, features = ["png", "jpeg"] }
+zbus = "5.13.2"
+# A menu call that hangs must not freeze the Tray page.
+async-io = "2"
+futures-lite = "2"

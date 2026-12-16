@@ -1,0 +1,14 @@
+[package]
+name = "notch-render"
+description = "Canvas backend: tiny-skia shapes and cosmic-text layout for the notch island."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+notch-core.workspace = true
+notch-ui.workspace = true
+tiny-skia = "0.12"
+cosmic-text = "0.19"

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Notch
+Comment=Living notch: music, lyrics, system
+Exec=notch
+Terminal=false
+Categories=Utility;
+Icon=notch
+X-GNOME-Autostart-enabled=true

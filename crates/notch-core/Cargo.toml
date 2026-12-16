@@ -1,0 +1,12 @@
+[package]
+name = "notch-core"
+description = "Pure logic and local system readings for the notch island."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# `statvfs` without unsafe code (drives' free space).
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }

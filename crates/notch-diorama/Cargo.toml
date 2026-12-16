@@ -1,0 +1,10 @@
+[package]
+name = "notch-diorama"
+description = "Oyenza Studio's Diorama picture (ported from studio-diorama, MIT)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]

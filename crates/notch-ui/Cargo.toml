@@ -1,0 +1,12 @@
+[package]
+name = "notch-ui"
+description = "Island state machine, themes, activities and pages; draws through a backend-agnostic canvas."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+notch-core.workspace = true
+notch-diorama = { path = "../notch-diorama" }
