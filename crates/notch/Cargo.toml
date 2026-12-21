@@ -19,11 +19,14 @@ notch-render.workspace = true
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"] }
 calloop = { version = "0.14", features = ["signals"] }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 # GPU readings without spawning nvidia-smi (90 µs vs 20 ms, measured).
 nvml-wrapper = "0.13"
 # Album art: PNG and JPEG only, no other codecs.
 image = { version = "0.24", default-features = false, features = ["png", "jpeg"] }
 zbus = "5.13.2"
+# Process-group stop for ffplay, reusing the workspace's rustix.
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 # A menu call that hangs must not freeze the Tray page.
 async-io = "2"
 futures-lite = "2"

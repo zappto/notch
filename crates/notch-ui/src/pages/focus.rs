@@ -34,6 +34,82 @@ const SKIP_W: f32 = 66.0;
 const SEG_MAX_W: f32 = 330.0;
 const DOT: f32 = 3.2;
 
+/// Duration of the ring's rewind / colour change after a reset, skip or
+/// phase switch (reference `RING_TWEEN_S`).
+pub const RING_TWEEN_S: f64 = 0.45;
+/// When the page hasn't been drawn for this long, show the current state
+/// without tweening.
+const STALE_S: f64 = 1.0;
+
+/// What the ring showed last frame, so a backwards jump (reset, skip, a
+/// finished phase) or a colour change can be tweened instead of snapping.
+#[derive(Clone, Copy, Debug)]
+pub struct RingTween {
+    last_draw: f64,
+    last_target: f32,
+    last_color: Color,
+    shown: f32,
+    shown_color: Color,
+    from: f32,
+    from_color: Color,
+    start: f64,
+}
+
+impl RingTween {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Progress and colour to draw this frame, plus whether a tween is
+    /// running (the app asks for another frame while it is).
+    pub fn state(&mut self, now: f64, target: f32, color: Color) -> (f32, Color, bool) {
+        if now - self.last_draw > STALE_S {
+            self.start = f64::NEG_INFINITY;
+        } else if target + 0.01 < self.last_target || color != self.last_color {
+            self.from = self.shown;
+            self.from_color = self.shown_color;
+            self.start = now;
+        }
+        let t = ((now - self.start) / RING_TWEEN_S).clamp(0.0, 1.0) as f32;
+        let (progress, shown_color, moving) = if t < 1.0 {
+            let e = ease_out_cubic(t);
+            (
+                self.from + (target - self.from) * e,
+                Color::lerp(self.from_color, color, e),
+                true,
+            )
+        } else {
+            (target, color, false)
+        };
+        self.last_draw = now;
+        self.last_target = target;
+        self.last_color = color;
+        self.shown = progress;
+        self.shown_color = shown_color;
+        (progress, shown_color, moving)
+    }
+}
+
+impl Default for RingTween {
+    fn default() -> Self {
+        Self {
+            last_draw: f64::NEG_INFINITY,
+            last_target: 0.0,
+            last_color: palette::ORANGE,
+            shown: 0.0,
+            shown_color: palette::ORANGE,
+            from: 0.0,
+            from_color: palette::ORANGE,
+            start: f64::NEG_INFINITY,
+        }
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
 /// A press on the page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
@@ -83,10 +159,12 @@ fn layout(body: Rect) -> Layout {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     c: &mut impl Canvas,
     body: Rect,
     pomodoro: &Pomodoro,
+    ring: (f32, Color),
     now: f64,
     use_24h: bool,
     clock: Option<&Local>,
@@ -99,15 +177,12 @@ pub fn draw(
     let active = pomodoro.is_active();
     let paused = active && !running;
 
-    let arc = if paused { color.with_alpha(140) } else { color };
-    c.ring(
-        l.ring,
-        RING_R,
-        RING_W,
-        pomodoro.progress(now),
-        palette::TRACK,
-        arc,
-    );
+    let arc = if paused {
+        ring.1.with_alpha(140)
+    } else {
+        ring.1
+    };
+    c.ring(l.ring, RING_R, RING_W, ring.0, palette::TRACK, arc);
 
     let remaining = pomodoro.remaining(now);
     let countdown = fmt_countdown(remaining);
@@ -287,6 +362,42 @@ mod tests {
             crate::pages::content_height(crate::pages::PageKind::Focus),
             H
         );
+    }
+
+    #[test]
+    fn the_ring_rewinds_and_recolours_over_the_tween() {
+        let mut tween = RingTween::new();
+        let (p, c, moving) = tween.state(0.0, 0.6, phase_color(Phase::Focus));
+        assert!(!moving);
+        assert!((p - 0.6).abs() < 1e-6);
+        assert_eq!(c, phase_color(Phase::Focus));
+
+        let (_, _, moving) = tween.state(0.1, 0.0, phase_color(Phase::Focus));
+        assert!(moving);
+        let mid = 0.1 + RING_TWEEN_S * 0.5;
+        let (p, _, moving) = tween.state(mid, 0.0, phase_color(Phase::Focus));
+        assert!(moving);
+        assert!(p > 0.0 && p < 0.6);
+
+        let (p, _, moving) = tween.state(mid + RING_TWEEN_S, 0.0, phase_color(Phase::Focus));
+        assert!(!moving);
+        assert!(p < 1e-5);
+
+        let start = mid + RING_TWEEN_S + 0.1;
+        let (_, _, moving) = tween.state(start, 0.2, color_key());
+        assert!(moving);
+        let (_, c, moving) = tween.state(start + RING_TWEEN_S * 0.5, 0.2, color_key());
+        assert!(moving);
+        assert_ne!(c, phase_color(Phase::Focus));
+        assert_ne!(c, color_key());
+        let (p, c, moving) = tween.state(start + RING_TWEEN_S, 0.2, color_key());
+        assert!(!moving);
+        assert!((p - 0.2).abs() < 1e-5);
+        assert_eq!(c, color_key());
+    }
+
+    fn color_key() -> Color {
+        phase_color(Phase::ShortBreak)
     }
 
     #[test]

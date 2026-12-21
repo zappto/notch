@@ -2,7 +2,7 @@
 Type=Application
 Name=Notch
 Comment=Living notch: music, lyrics, system
-Exec=notch
+Exec=systemctl --user start notch.service
 Terminal=false
 Categories=Utility;
 Icon=notch

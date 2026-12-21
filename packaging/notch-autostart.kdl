@@ -1,9 +1,6 @@
-// niri: start the island at login and let it own notifications.
-// Put this line in niri's spawn-at-startup config, and remove (or comment)
-// the dunst line: notch asks for org.freedesktop.Notifications with
-// DoNotQueue and never replaces another daemon, so dunst starting first
-// leaves the island out of the way.
-//
-// The line assumes `notch` is on PATH (a package install). For a checkout,
-// use the absolute path to the release binary instead.
-spawn-at-startup "notch"
+// niri: start the island through its systemd user service and let it own notifications.
+// The service (packaging/notch.service) restarts notch on failure; dunst is
+// taken back over if it grabbed org.freedesktop.Notifications during a restart.
+// Keep this line OR enable notch.service (WantedBy=niri.service), not a raw
+// `spawn-at-startup "notch"`, and remove/comment the dunst line.
+spawn-at-startup "systemctl" "--user" "start" "notch.service"

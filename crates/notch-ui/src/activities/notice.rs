@@ -11,6 +11,7 @@ use notch_core::data::notice::{Glyph, Notice, Said};
 use notch_core::geom::{palette, Color, Point, Rect};
 
 use crate::canvas::{Align, Canvas, Image, Seg, TextStyle, Weight};
+use crate::icons::{self, Icon};
 use crate::themes::pill;
 
 /// The expanded island's width and a notification's height: 371 pt wide on
@@ -128,6 +129,8 @@ pub fn draw(
             let color = said.color.unwrap_or_else(|| {
                 if notice.urgency == 2 {
                     palette::RED
+                } else if glyph == Glyph::Moon {
+                    c.look().accent.unwrap_or(palette::ACCENT)
                 } else {
                     glyph_color(glyph)
                 }
@@ -283,6 +286,7 @@ fn draw_glyph(c: &mut impl Canvas, r: Rect, glyph: Glyph, ink: Color) {
             c.line(p(0.34, 0.30), p(0.34, 0.19), ink, lw);
             c.line(p(0.48, 0.30), p(0.48, 0.19), ink, lw);
         }
+        Glyph::Moon => icons::draw(c, Icon::Moon, r, ink),
         Glyph::App => {
             c.stroke_rrect(boxed(0.16, 0.22, 0.68, 0.56), r.w * 0.10, ink, lw);
             c.line(p(0.17, 0.38), p(0.83, 0.38), ink, lw);
@@ -308,6 +312,7 @@ fn glyph_color(glyph: Glyph) -> Color {
         Glyph::System => Color::rgb(0x5A, 0x5F, 0x6B),
         Glyph::Timer => Color::rgb(0xFF, 0x9F, 0x0A),
         Glyph::Coffee => Color::rgb(0x30, 0xD1, 0x58),
+        Glyph::Moon => Color::rgb(0xB9, 0xAE, 0xF7),
         Glyph::App => Color::rgb(0x2F, 0x6F, 0xE0),
     }
 }

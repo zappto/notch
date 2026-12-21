@@ -79,6 +79,20 @@ pub struct PhaseEnded {
     pub auto_started: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SavedRun {
+    Idle,
+    Running { remaining: f64 },
+    Paused { remaining: f64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PomodoroSnapshot {
+    pub phase: Phase,
+    pub run: SavedRun,
+    pub cycle_done: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Pomodoro {
     pub cfg: PomodoroConfig,
@@ -96,6 +110,44 @@ impl Pomodoro {
             run: RunState::Idle,
             cycle_done: 0,
         }
+    }
+
+    /// The state to keep across a restart: the phase, how far the current
+    /// run has left, and the long-break cycle count.
+    pub fn snapshot(&self, now: f64) -> PomodoroSnapshot {
+        let run = match self.run {
+            RunState::Idle => SavedRun::Idle,
+            RunState::Running { ends_at } => SavedRun::Running {
+                remaining: (ends_at - now).max(0.0),
+            },
+            RunState::Paused { remaining } => SavedRun::Paused {
+                remaining: remaining.max(0.0),
+            },
+        };
+        PomodoroSnapshot {
+            phase: self.phase,
+            run,
+            cycle_done: self.cycle_done,
+        }
+    }
+
+    /// Restore a saved snapshot. `elapsed` is the wall time spent with the
+    /// process down: a running phase keeps counting through it, and reaches
+    /// zero if it would have finished; a paused phase stays paused.
+    pub fn restore(cfg: PomodoroConfig, saved: PomodoroSnapshot, elapsed: f64, now: f64) -> Self {
+        let mut p = Self::new(cfg);
+        p.phase = saved.phase;
+        p.cycle_done = saved.cycle_done;
+        p.run = match saved.run {
+            SavedRun::Idle => RunState::Idle,
+            SavedRun::Running { remaining } => RunState::Running {
+                ends_at: now + (remaining.max(0.0) - elapsed.max(0.0)).max(0.0),
+            },
+            SavedRun::Paused { remaining } => RunState::Paused {
+                remaining: remaining.max(0.0),
+            },
+        };
+        p
     }
 
     pub fn phase_duration(&self, phase: Phase) -> f64 {
@@ -344,5 +396,31 @@ mod tests {
             ),
             (1, 1, 120, 12)
         );
+    }
+
+    #[test]
+    fn a_snapshot_restores_running_paused_and_idle_time() {
+        let mut p = pomo();
+        p.start(0.0);
+        p.pause(100.0);
+        let paused = p.snapshot(100.0);
+        let back = Pomodoro::restore(p.cfg.clone(), paused, 50.0, 0.0);
+        assert_eq!(back.remaining(0.0), 1400.0);
+        assert!(matches!(back.run, RunState::Paused { .. }));
+
+        let mut p = pomo();
+        p.start(0.0);
+        let running = p.snapshot(100.0);
+        let back = Pomodoro::restore(p.cfg.clone(), running, 400.0, 0.0);
+        assert_eq!(back.remaining(0.0), 1000.0);
+        assert!(back.is_running());
+
+        let expired = Pomodoro::restore(p.cfg.clone(), running, 5000.0, 0.0);
+        assert_eq!(expired.remaining(0.0), 0.0);
+
+        let idle_p = pomo();
+        let idle = Pomodoro::restore(idle_p.cfg.clone(), idle_p.snapshot(0.0), 0.0, 0.0);
+        assert_eq!(idle.phase, Phase::Focus);
+        assert!(!idle.is_active());
     }
 }

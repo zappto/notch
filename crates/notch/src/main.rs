@@ -22,6 +22,7 @@ use notch_ui::activities;
 use notch_ui::canvas::Canvas;
 use notch_ui::island::{Geom, HudKind, HIT_MARGIN, SHOULDER};
 use notch_ui::pages::header;
+use notch_ui::pages::markets as markets_page;
 use notch_ui::pages::media;
 use notch_ui::pages::settings as settings_page;
 use notch_ui::pages::system::{self, Module};
@@ -103,6 +104,7 @@ fn main() -> ExitCode {
             || a == "--render-tasks"
             || a == "--render-notice"
             || a == "--render-window"
+            || a == "--render-markets"
             || a == "--render-hud"
             || a == "--render-tray"
             || a == "--render-downloads"
@@ -114,6 +116,7 @@ fn main() -> ExitCode {
         let open_downloads = args.iter().any(|a| a == "--downloads");
         let open_focus = args.iter().any(|a| a == "--focus");
         let open_tasks = args.iter().any(|a| a == "--tasks");
+        let open_prayer = args.iter().any(|a| a == "--prayer");
         let download = args
             .iter()
             .position(|a| a == "--download")
@@ -124,6 +127,7 @@ fn main() -> ExitCode {
             open_downloads,
             open_focus,
             open_tasks,
+            open_prayer,
             download,
         ) {
             Ok(()) => ExitCode::SUCCESS,
@@ -163,6 +167,19 @@ fn main() -> ExitCode {
     }
     if args[i] == "--render-hud" {
         return match render_hud(&path) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("render failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if args[i] == "--render-markets" {
+        return match render_markets(&path) {
             Ok(line) => {
                 println!("{line}");
                 ExitCode::SUCCESS
@@ -300,16 +317,170 @@ fn render_hud(path: &str) -> Result<String, String> {
     ))
 }
 
+/// Draw the Markets page with made-up quotes and a chart, and save it.
+fn render_markets(path: &str) -> Result<String, String> {
+    use notch_core::markets::{AssetKind, Board, Category, History, Phase, Quote};
+    let store = notch_core::markets::MarketStore::default();
+    let field = notch_ui::text_field::TextField::new(40);
+    let mut spark = Vec::new();
+    for i in 0..36 {
+        let t = 1_797_559_200 + i * 300;
+        let drift = (i as f64 * 0.32).sin() * 14.0 + (i as f64 * 0.11).cos() * 8.0;
+        let p = 5076.0 + i as f64 * 2.5 + drift;
+        spark.push((t, p));
+    }
+    let mk =
+        |code: &str, name: &str, price: f64, prev: f64, volume: Option<f64>, mcap: Option<f64>| {
+            let mut own = Vec::new();
+            for i in 0..36 {
+                let t = 1_797_559_200 + i * 300;
+                let f = i as f64 / 35.0;
+                let wave = (i as f64 * 0.4).sin() * 8.0 + (i as f64 * 0.17).cos() * 5.0;
+                let p = prev + (price - prev) * f + wave * (price / 5000.0).max(0.2);
+                own.push((t, p));
+            }
+            Quote {
+                code: code.into(),
+                name: name.into(),
+                kind: AssetKind::Stock,
+                currency: "IDR".into(),
+                price,
+                prev,
+                open: Some(prev + 20.0),
+                high: Some(price.max(prev + 30.0)),
+                low: Some(prev - 30.0),
+                volume,
+                value: volume.map(|v| v * price),
+                w52: Some((price * 0.82, price * 1.13)),
+                mcap,
+                spark: own,
+                delayed: true,
+                source: "Delayed Quote".into(),
+            }
+        };
+    let rows = vec![
+        Quote {
+            code: "IHSG".into(),
+            name: "IDX Composite".into(),
+            kind: AssetKind::Index,
+            currency: "IDR".into(),
+            price: 5167.367,
+            prev: 5076.0,
+            open: Some(5094.385),
+            high: Some(5175.888),
+            low: Some(5094.385),
+            volume: None,
+            value: None,
+            w52: Some((4824.364, 9174.474)),
+            mcap: None,
+            spark: spark.clone(),
+            delayed: true,
+            source: "Delayed Quote".into(),
+        },
+        mk(
+            "BBCA",
+            "PT Bank Central Asia Tbk",
+            5850.0,
+            5600.0,
+            Some(64_136_700.0),
+            Some(718_825_993_535_488.0),
+        ),
+        mk(
+            "BBRI",
+            "PT Bank Rakyat Indonesia Tbk",
+            4120.0,
+            4190.0,
+            Some(88_213_400.0),
+            Some(623_000_000_000_000.0),
+        ),
+        mk(
+            "BMRI",
+            "PT Bank Mandiri Tbk",
+            6450.0,
+            6325.0,
+            Some(41_500_000.0),
+            Some(602_000_000_000_000.0),
+        ),
+        mk(
+            "TLKM",
+            "PT Telkom Indonesia Tbk",
+            2810.0,
+            2790.0,
+            Some(39_100_000.0),
+            Some(278_000_000_000_000.0),
+        ),
+        mk(
+            "ASII",
+            "PT Astra International Tbk",
+            5125.0,
+            5200.0,
+            Some(22_000_000.0),
+            Some(207_000_000_000_000.0),
+        ),
+    ];
+    let board = Board {
+        rows,
+        at: 1_797_559_200,
+        delayed: true,
+        source: "Delayed Quote".into(),
+        phase: Phase::Open,
+        stale: false,
+    };
+    let history = History {
+        code: "IHSG".into(),
+        points: spark,
+        prev: Some(5076.0),
+    };
+    let view = markets_page::View {
+        category: Category::Stocks,
+        store: &store,
+        board: Some(&board),
+        chart: Some(&history),
+        adding: false,
+        editing: false,
+        query: &field,
+        results: &[],
+        hover: None,
+        drag: None,
+        scroll: 0.0,
+        now: 1_797_559_200,
+        status: "Open · delayed".into(),
+        error: None,
+        scrub: None,
+    };
+    let scale: f32 = 2.0;
+    let (w, h): (f32, f32) = (620.0, 444.0);
+    let mut c = SkiaCanvas::new(
+        (w * scale).round() as u32,
+        (h * scale).round() as u32,
+        scale,
+    )
+    .ok_or_else(|| "could not allocate the canvas".to_string())?;
+    c.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgb(0x11, 0x11, 0x14));
+    markets_page::draw(&mut c, Rect::new(0.0, 0.0, w, h), &view);
+    c.pixmap()
+        .save_png(path)
+        .map_err(|e| format!("writing {path}: {e}"))?;
+    Ok(format!(
+        "saved {path} {}x{}px at {scale}x (Markets)",
+        c.pixmap().width(),
+        c.pixmap().height()
+    ))
+}
+
 /// Draw the Settings window's content at its resting size and save it.
 fn render_window(path: &str, section: Option<&str>) -> Result<String, String> {
     let settings = crate::services::store::load().0;
     let section = match section {
         Some("fan") => settings_window::Section::Fan,
         Some("island") => settings_window::Section::Island,
+        Some("addons") => settings_window::Section::Addons,
         Some("focus") => settings_window::Section::Focus,
+        Some("prayer") => settings_window::Section::Prayer,
         Some("popups") => settings_window::Section::Popups,
         _ => settings_window::Section::Appearance,
     };
+    let prayer_on = settings_window::Section::shown(section, true) && settings.addon_on("sholat");
     let helper = std::path::Path::new("/usr/local/bin/tuf-power").is_file();
     let conf = notch_core::data::fan::conf_text()
         .and_then(|text| notch_core::data::fan::conf_preset(&text));
@@ -327,7 +498,15 @@ fn render_window(path: &str, section: Option<&str>) -> Result<String, String> {
     )
     .ok_or_else(|| "could not allocate the canvas".to_string())?;
     c.clear();
-    settings_window::draw(&mut c, &settings, section, (w, h), Some(&fan));
+    settings_window::draw(
+        &mut c,
+        &settings,
+        section,
+        (w, h),
+        Some(&fan),
+        prayer_on || section == settings_window::Section::Prayer,
+        settings_window::AddonView::default(),
+    );
     c.pixmap()
         .save_png(path)
         .map_err(|e| format!("writing {path}: {e}"))?;
@@ -501,10 +680,15 @@ fn render(
         } else if focus_page {
             let mut pomo = notch_core::pomodoro::Pomodoro::new(settings.pomodoro.clone());
             pomo.start(0.0);
+            let ring = (
+                pomo.progress(600.0),
+                notch_ui::pages::focus::phase_color(pomo.phase),
+            );
             notch_ui::pages::focus::draw(
                 &mut c,
                 body,
                 &pomo,
+                ring,
                 600.0,
                 settings.use_24h,
                 clock.as_ref(),
@@ -602,6 +786,7 @@ fn render(
             clock.as_ref(),
             settings.use_24h,
             settings_page || advanced,
+            None,
         );
     } else if theme == Theme::Diorama {
         if let Some(clock) = clock.as_ref() {

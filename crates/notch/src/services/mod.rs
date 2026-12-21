@@ -10,6 +10,8 @@
 //! (yt-dlp), `market` (harga saham dari sumber bebas), `location` (GeoClue),
 //! `autostart`, `secrets`.
 
+pub mod addons;
+pub mod adzan;
 pub mod appicon;
 pub mod apple;
 pub mod bluetooth;
@@ -17,12 +19,15 @@ pub mod clipboard;
 pub mod downloader;
 pub mod fan;
 pub mod fullscreen;
+pub mod geocode;
 pub mod gpu;
 pub mod lyrics;
+pub mod markets;
 pub mod media;
 pub mod meter;
 pub mod notifications;
 pub mod processes;
+pub mod sound;
 pub mod stats;
 pub mod store;
 pub mod tray;

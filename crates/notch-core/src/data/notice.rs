@@ -94,6 +94,8 @@ pub enum Glyph {
     Timer,
     /// The Focus timer's phase ended (back to focus).
     Coffee,
+    /// A prayer's time came.
+    Moon,
     App,
 }
 
@@ -214,6 +216,8 @@ impl Notice {
             Glyph::System
         } else if has(&app, &["break"]) {
             Glyph::Coffee
+        } else if has(&app, &["prayer", "sholat", "adzan"]) {
+            Glyph::Moon
         } else if has(&app, &["focus", "pomodoro"]) {
             Glyph::Timer
         } else {
@@ -292,6 +296,11 @@ mod tests {
         n = notice("Update ready", "");
         n.app = "System".into();
         assert_eq!(n.glyph(), Glyph::System);
+
+        n = notice("It's time for Ashar", "");
+        n.app = "Prayer".into();
+        n.app_id = "notch.prayer".into();
+        assert_eq!(n.glyph(), Glyph::Moon);
 
         n = notice("Hello", "");
         n.app = "Something".into();

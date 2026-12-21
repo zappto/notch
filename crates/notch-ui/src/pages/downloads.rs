@@ -247,16 +247,38 @@ fn draw_field(c: &mut impl Canvas, layout: &Layout, view: &View<'_>) {
         layout.field.w - 20.0,
         layout.field.h,
     );
-    let style = TextStyle::body().color(if view.field.is_empty() {
+    let blank = view.field.is_empty() && !view.field.is_composing();
+    let style = TextStyle::body().color(if blank {
         palette::TEXT_FAINT
     } else {
         palette::TEXT
     });
-    if view.field.is_empty() {
+    if blank {
         c.text("Paste a link", text_rect, &style);
     } else if view.focus {
-        let (_, visible, cursor) = view.field.visible(LINK_CHARS);
-        c.text(visible, text_rect, &style);
+        let (start, visible, cursor) = view.field.visible_composed(LINK_CHARS);
+        c.text(&visible, text_rect, &style);
+        if let Some((from, to)) = view.field.preedit_range() {
+            let shown = visible.chars().count();
+            let from = from.saturating_sub(start).min(shown);
+            let to = to.saturating_sub(start).min(shown);
+            if to > from {
+                let a: String = visible.chars().take(from).collect();
+                let b: String = visible.chars().take(to).collect();
+                let x0 = c.measure(&a, &style, f32::INFINITY).0;
+                let x1 = c.measure(&b, &style, f32::INFINITY).0;
+                c.fill_rrect(
+                    Rect::new(
+                        text_rect.x + x0,
+                        text_rect.y + text_rect.h - 8.0,
+                        (x1 - x0).max(1.0),
+                        1.5,
+                    ),
+                    0.75,
+                    palette::TEXT_DIM,
+                );
+            }
+        }
         let prefix: String = visible.chars().take(cursor).collect();
         let (width, _) = c.measure(&prefix, &style, text_rect.w);
         let x = (text_rect.x + width).min(text_rect.right() - 1.0);

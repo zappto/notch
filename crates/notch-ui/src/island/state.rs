@@ -18,6 +18,10 @@ pub enum Activity {
     Media,
     /// The Downloader add-on's progress.
     Download,
+    /// The Pomodoro timer's phase and remaining time.
+    Focus,
+    /// The minutes before the next prayer.
+    Prayer,
 }
 
 /// What a pop-up shows (`state.rs:120-125`).
@@ -94,7 +98,7 @@ impl Mode {
 pub const DEFAULT_DWELL: f64 = 0.220;
 
 /// Delay after the pointer leaves before closing; `0` closes on the next frame.
-pub const DEFAULT_COLLAPSE_DELAY: f64 = 0.0;
+pub const DEFAULT_COLLAPSE_DELAY: f64 = 0.1;
 
 /// After a press-and-hold ends, the island waits this long before closing, so
 /// a click does not snap it shut under the finger.
@@ -202,12 +206,13 @@ mod tests {
     }
 
     #[test]
-    fn collapse_is_immediate_by_default() {
+    fn collapse_waits_a_short_grace_by_default() {
         let mut h = HoverState::default();
         h.enter(10.0);
         h.leave(12.0);
-        assert!(h.collapse_due(12.0));
-        assert_eq!(h.collapse_at(), Some(12.0));
+        assert!(!h.collapse_due(12.0));
+        assert!(h.collapse_due(12.1));
+        assert_eq!(h.collapse_at(), Some(12.1));
     }
 
     #[test]

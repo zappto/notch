@@ -193,6 +193,136 @@ fn save_focus_at(
     fs::rename(&tmp, path)
 }
 
+/// `$XDG_STATE_HOME/notch/focus.state.tsv`, else `~/.local/state/notch/focus.state.tsv`.
+pub fn focus_state_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    Some(base.join("notch").join("focus.state.tsv"))
+}
+
+fn unix_now_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// The saved Pomodoro state and the wall time elapsed since it was written.
+pub fn load_focus_state() -> Option<(notch_core::pomodoro::PomodoroSnapshot, f64)> {
+    let path = focus_state_path()?;
+    load_focus_state_at(&path, unix_now_f64())
+}
+
+fn load_focus_state_at(
+    path: &Path,
+    now_unix: f64,
+) -> Option<(notch_core::pomodoro::PomodoroSnapshot, f64)> {
+    use notch_core::pomodoro::{Phase, PomodoroSnapshot, SavedRun};
+    let text = fs::read_to_string(path).ok()?;
+    let mut phase = None;
+    let mut run = None;
+    let mut remaining: Option<f64> = None;
+    let mut cycle_done = 0u32;
+    let mut saved_at: Option<f64> = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.trim().split_once('\t') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        match key {
+            "version" => {
+                if value != "1" {
+                    return None;
+                }
+            }
+            "phase" => phase = Some(value.to_string()),
+            "run" => run = Some(value.to_string()),
+            "remaining" => remaining = Some(value.parse().ok()?),
+            "cycle_done" => cycle_done = value.parse().ok()?,
+            "saved_at" => saved_at = Some(value.parse().ok()?),
+            _ => {}
+        }
+    }
+    let phase = match phase?.as_str() {
+        "focus" => Phase::Focus,
+        "short_break" => Phase::ShortBreak,
+        "long_break" => Phase::LongBreak,
+        _ => return None,
+    };
+    let remaining = remaining.unwrap_or(0.0);
+    if !remaining.is_finite() || remaining < 0.0 {
+        return None;
+    }
+    let run = match run?.as_str() {
+        "idle" => SavedRun::Idle,
+        "running" => SavedRun::Running { remaining },
+        "paused" => SavedRun::Paused { remaining },
+        _ => return None,
+    };
+    let saved_at = saved_at?;
+    if !saved_at.is_finite() {
+        return None;
+    }
+    let elapsed = (now_unix - saved_at).max(0.0);
+    Some((
+        PomodoroSnapshot {
+            phase,
+            run,
+            cycle_done,
+        },
+        elapsed,
+    ))
+}
+
+/// Write the current Pomodoro state atomically; a damaged or missing file
+/// only loses the running timer, never the settings.
+pub fn save_focus_state(snapshot: notch_core::pomodoro::PomodoroSnapshot) -> io::Result<()> {
+    let Some(path) = focus_state_path() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no state directory",
+        ));
+    };
+    save_focus_state_at(&path, snapshot, unix_now_f64())
+}
+
+fn save_focus_state_at(
+    path: &Path,
+    snapshot: notch_core::pomodoro::PomodoroSnapshot,
+    saved_at: f64,
+) -> io::Result<()> {
+    use notch_core::pomodoro::{Phase, SavedRun};
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let (run_name, remaining) = match snapshot.run {
+        SavedRun::Idle => ("idle", 0.0),
+        SavedRun::Running { remaining } => ("running", remaining.max(0.0)),
+        SavedRun::Paused { remaining } => ("paused", remaining.max(0.0)),
+    };
+    let phase = match snapshot.phase {
+        Phase::Focus => "focus",
+        Phase::ShortBreak => "short_break",
+        Phase::LongBreak => "long_break",
+    };
+    let text = format!(
+        "version\t1\nphase\t{phase}\nrun\t{run_name}\nremaining\t{remaining:.3}\ncycle_done\t{}\nsaved_at\t{saved_at:.3}\n",
+        snapshot.cycle_done
+    );
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut file = File::create(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)
+}
+
 /// `$XDG_STATE_HOME/notch/tasks.tsv`, else `~/.local/state/notch/tasks.tsv`.
 pub fn tasks_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
@@ -436,6 +566,37 @@ mod focus_tests {
     }
 
     #[test]
+    fn a_focus_state_round_trips_with_elapsed_wall_time() {
+        let path = scratch("focus-state-round");
+        let snapshot = notch_core::pomodoro::PomodoroSnapshot {
+            phase: notch_core::pomodoro::Phase::ShortBreak,
+            run: notch_core::pomodoro::SavedRun::Running { remaining: 240.0 },
+            cycle_done: 2,
+        };
+        save_focus_state_at(&path, snapshot, 1000.0).unwrap();
+        let (back, elapsed) = load_focus_state_at(&path, 1060.0).unwrap();
+        assert_eq!(back, snapshot);
+        assert!((elapsed - 60.0).abs() < 1e-6);
+        let paused = notch_core::pomodoro::PomodoroSnapshot {
+            run: notch_core::pomodoro::SavedRun::Paused { remaining: 12.5 },
+            ..snapshot
+        };
+        save_focus_state_at(&path, paused, 1000.0).unwrap();
+        let (back, _) = load_focus_state_at(&path, 999.0).unwrap();
+        assert_eq!(back, paused);
+        assert_eq!(load_focus_state_at(&path, 2000.0).unwrap().1, 1000.0);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_corrupt_focus_state_is_ignored() {
+        let path = scratch("focus-state-corrupt");
+        fs::write(&path, "phase\tunknown\nrun\trunning\nremaining\tnope\n").unwrap();
+        assert!(load_focus_state_at(&path, 0.0).is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn a_year_old_day_is_pruned() {
         let path = scratch("focus-prune");
         fs::write(&path, "2000-01-01\t5\n2999-01-01\t2\n").unwrap();
@@ -483,5 +644,169 @@ mod task_tests {
         assert_eq!(back.tasks[1].done_unix, Some(30));
         assert_eq!(back.next_id, 3);
         let _ = fs::remove_file(&path);
+    }
+}
+
+pub fn markets_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    Some(base.join("notch").join("markets.tsv"))
+}
+
+pub fn load_markets() -> notch_core::markets::MarketStore {
+    markets_path()
+        .map(|path| load_markets_at(&path))
+        .unwrap_or_default()
+}
+
+fn load_markets_at(path: &Path) -> notch_core::markets::MarketStore {
+    use notch_core::markets::{Category, MarketStore, Range, Show, Watchlist};
+    let mut store = MarketStore::default();
+    let Ok(text) = fs::read_to_string(path) else {
+        return store;
+    };
+    let mut seen = [false; 3];
+    let idx = |c: Category| match c {
+        Category::Stocks => 0,
+        Category::Currency => 1,
+        Category::Crypto => 2,
+    };
+    for line in text.lines() {
+        let mut parts = line.splitn(4, '\t');
+        let (Some(kind), Some(cat), Some(val)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some(cat) = Category::from_key(cat.trim()) else {
+            continue;
+        };
+        if !seen[idx(cat)] {
+            seen[idx(cat)] = true;
+            *store.list_mut(cat) = Watchlist {
+                codes: Vec::new(),
+                pick: String::new(),
+                show: Show::Percent,
+                range: Range::Day,
+            };
+        }
+        let val = val.trim();
+        match kind.trim() {
+            "watch" => {
+                if let Some(code) = notch_core::markets::normalize(cat, val) {
+                    store.list_mut(cat).add(&code);
+                }
+            }
+            "pick" => {
+                if let Some(code) = notch_core::markets::normalize(cat, val) {
+                    store.list_mut(cat).pick = code;
+                }
+            }
+            "show" => {
+                if let Some(show) = Show::from_key(val) {
+                    store.list_mut(cat).show = show;
+                }
+            }
+            "range" => {
+                if let Some(range) = Range::from_key(val) {
+                    store.list_mut(cat).range = range;
+                }
+            }
+            _ => {}
+        }
+    }
+    for cat in Category::ALL {
+        let list = store.list_mut(cat);
+        list.tidy(cat);
+        if cat == Category::Stocks
+            && !list.codes.iter().any(|c| c == notch_core::markets::INDEX)
+            && list.pick.is_empty()
+        {
+            list.pick = notch_core::markets::INDEX.into();
+        }
+    }
+    store
+}
+
+pub fn save_markets(store: &notch_core::markets::MarketStore) -> io::Result<()> {
+    let Some(path) = markets_path() else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no state directory",
+        ));
+    };
+    save_markets_at(&path, store)
+}
+
+fn save_markets_at(path: &Path, store: &notch_core::markets::MarketStore) -> io::Result<()> {
+    use notch_core::markets::Category;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut text = String::new();
+    for cat in Category::ALL {
+        let list = store.list(cat);
+        for code in &list.codes {
+            text.push_str(&format!("watch\t{}\t{code}\n", cat.key()));
+        }
+        text.push_str(&format!("pick\t{}\t{}\n", cat.key(), list.pick));
+        text.push_str(&format!("show\t{}\t{}\n", cat.key(), list.show.key()));
+        text.push_str(&format!("range\t{}\t{}\n", cat.key(), list.range.key()));
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut file = File::create(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod markets_tests {
+    use super::*;
+    use notch_core::markets::{Category, MarketStore, Range, Show};
+
+    #[test]
+    fn markets_round_trip_and_junk_lines() {
+        let dir = std::env::temp_dir().join(format!("notch-markets-test-{}", std::process::id()));
+        let path = dir.join("markets.tsv");
+        let mut store = MarketStore::default();
+        store.stocks.add("ADRO");
+        store.stocks.pick = "BBCA".into();
+        store.stocks.show = Show::Cap;
+        store.stocks.range = Range::Year;
+        store.currency.codes.clear();
+        store.currency.pick.clear();
+        save_markets_at(&path, &store).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("watch\tstocks\tBBCA"));
+        assert!(text.contains("pick\tstocks\tBBCA"));
+        assert!(text.contains("show\tstocks\tcap"));
+        assert!(text.contains("range\tstocks\t1y"));
+        let back = load_markets_at(&path);
+        assert_eq!(back.stocks, store.stocks);
+        assert_eq!(back.currency.codes, Vec::<String>::new());
+        assert_eq!(back.crypto, MarketStore::default().crypto);
+        std::fs::write(
+            &path,
+            "junk\nwatch\tstocks\tBAD\nwatch\tstocks\tBBCA\nwatch\tstocks\tBBCA\n",
+        )
+        .unwrap();
+        let back = load_markets_at(&path);
+        assert_eq!(back.stocks.codes, vec!["BBCA".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_markets_file_uses_defaults() {
+        let path =
+            std::env::temp_dir().join(format!("notch-markets-none-{}.tsv", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(load_markets_at(&path), MarketStore::default());
+        assert_eq!(Category::ALL.len(), 3);
     }
 }

@@ -8,9 +8,11 @@
 //! ditentukan di `island`, bukan di dalam aktivitas.
 
 pub mod clock;
+pub mod focus;
 pub mod hud;
 pub mod media;
 pub mod notice;
+pub mod prayer;
 pub mod status;
 pub use clock::draw as draw_resting;
 pub use hud::{draw as draw_hud, size as hud_size, size_of_tag as hud_size_tag, CLASSIC_H, PILL_H};

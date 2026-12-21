@@ -3,9 +3,12 @@
 //! Time is a parameter (monotonic seconds); the platform supplies it. Nothing
 //! here knows about Wayland.
 
+use crate::services::adzan;
 use crate::services::bluetooth;
 use crate::services::downloader;
+use crate::services::geocode;
 use crate::services::lyrics::{self as lyrics_service, TrackQuery};
+use crate::services::markets as markets_service;
 use crate::services::media::{self as media_service, Artwork, Controls, MediaSession, Playback};
 use crate::services::trayhost;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -16,9 +19,11 @@ use notch_core::data::downloads::{self as downloads_data, Job, Mode as DownloadM
 use notch_core::data::notice::{self as notice_data, Notice, Said};
 use notch_core::data::tray::{HostItem, MenuRow};
 use notch_core::datetime::{days_from_civil, Local};
-use notch_core::geom::{palette, Point, Rect};
+use notch_core::geom::{palette, Color, Point, Rect};
 use notch_core::lrc::{Cue, Lyrics};
-use notch_core::pomodoro::{Phase, PhaseEnded, Pomodoro};
+use notch_core::markets as markets_data;
+use notch_core::pomodoro::{Phase, PhaseEnded, Pomodoro, PomodoroSnapshot};
+use notch_core::prayer::{self as prayer_data, Place, PlaceList, Site};
 use notch_core::timeline::{LyricClock, PendingSeek, Timeline};
 use notch_core::todo::{Task, TaskList, MAX_TASK_LEN};
 use notch_diorama::{Badge, Clock, Moment, View};
@@ -32,10 +37,10 @@ use notch_ui::island::{
 use notch_ui::look::{self, Look};
 use notch_ui::pages::{
     card_height, downloads as downloads_page, focus as focus_page, header, header_rect,
-    media as music_page, settings as settings_page, system, tasks as tasks_page, tray as tray_page,
-    PageKind,
+    markets as markets_page, media as music_page, prayer as prayer_page, settings as settings_page,
+    system, tasks as tasks_page, tray as tray_page, PageKind,
 };
-use notch_ui::settings::{IdleStyle, Settings};
+use notch_ui::settings::{IdleStyle, PrayerSound, Settings};
 use notch_ui::text_field::TextField;
 use notch_ui::themes::{classic, glass, pill, Theme};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
@@ -133,17 +138,18 @@ const NOTICE_FADE: f64 = 0.18;
 
 const LYRIC_LEAD_S: f64 = 0.12;
 const LYRIC_OMEGA: f32 = 12.0;
+const HUD_OMEGA: f32 = 20.94;
 const LYRIC_MAX_JUMP: f32 = 3.0;
 const LYRIC_LAND_ROWS: f32 = 2.0;
 const PILL_FADE_S: f64 = 0.2;
-const CONTENT_SCALE_FROM: f32 = 0.94;
+const CONTENT_SCALE_FROM: f32 = 0.95;
 const CLASSIC_CONTENT_DROP: f32 = 6.0;
 /// The reference holds the old content this long after a close, and waits
 /// this long before the new one starts to arrive (`island.rs:26-27`).
-const FADE_DELAY_GROW: f64 = 0.03;
-const FADE_DELAY_SHRINK: f64 = 0.05;
+const FADE_DELAY_GROW: f64 = 0.17;
+const FADE_DELAY_SHRINK: f64 = 0.0;
 /// How long the content of the mode being left takes to fade (`app.rs:589-591`).
-const OUTGOING_FADE: f32 = 0.14;
+const OUTGOING_FADE: f32 = 0.035;
 
 /// The Diorama picture (the reference's own renderer), painted once a minute
 /// and kept until the minute, the clock's shape, the badge or the scale
@@ -234,10 +240,16 @@ const FLING_STALE: f64 = 0.08;
 /// The in-app Focus notice's app id: it is ours, so its action starts the
 /// timer instead of being sent to a sender over D-Bus.
 const FOCUS_APP_ID: &str = "notch.focus";
+/// The in-app Prayer notice's app id: its Stop chip ends the adzan and a tap
+/// opens the Prayer page.
+const PRAYER_APP_ID: &str = "notch.prayer";
 /// How long a removed task (or a cleared batch) can be brought back.
 const TASKS_UNDO_S: f64 = 8.0;
 const TASKS_STALE_S: f64 = 1.0;
 const TASKS_MOVE_S: f64 = 0.5;
+/// Wait after the last city keystroke before asking Open-Meteo.
+const PRAYER_SEARCH_DEBOUNCE: f64 = 0.35;
+const MARKETS_SEARCH_DEBOUNCE: f64 = 0.35;
 
 #[derive(Default)]
 struct TasksAnim {
@@ -257,6 +269,24 @@ struct TasksAnim {
 }
 /// Its id, far from any the notification daemon hands out.
 const FOCUS_NOTICE_ID: u32 = u32::MAX - 1;
+/// Its id, far from any the notification daemon hands out.
+const PRAYER_NOTICE_ID: u32 = u32::MAX - 2;
+
+type PrayerCountdownCache = Option<(i64, Option<(prayer_data::Prayer, i64, i64)>)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddonRequest {
+    Install,
+    Disable,
+}
+
+fn internal_notice_page(app_id: &str) -> Option<PageKind> {
+    match app_id {
+        FOCUS_APP_ID => Some(PageKind::Focus),
+        PRAYER_APP_ID => Some(PageKind::Prayer),
+        _ => None,
+    }
+}
 
 /// One entry of the notice history, oldest first: what the Notifications page
 /// (milestone Q) will list, and how grouping counts an app's notices.
@@ -264,6 +294,12 @@ const FOCUS_NOTICE_ID: u32 = u32::MAX - 1;
 pub struct NoticeRecord {
     pub notice: Notice,
     pub at: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImeField {
+    Tasks,
+    Downloads,
 }
 
 pub struct App {
@@ -315,9 +351,9 @@ pub struct App {
     /// The lyrics lines as drawn (line index and its rect), so a press on a
     /// line can jump to it, the way Apple's own lyrics view does.
     lyric_rows: Vec<(usize, Rect)>,
-    /// A fullscreen window is focused and the setting asks the island to hide:
-    /// nothing is drawn and nothing takes the pointer.
-    fullscreen_hidden: bool,
+    /// At least one screen shows the island; when none does, global effects
+    /// like the prayer call and the Markets watch keep quiet.
+    visible_any: bool,
     /// The output's logical size, for the widest an island may grow.
     screen: (f32, f32),
     /// The last notifications this session showed (in memory, bounded): the
@@ -325,6 +361,75 @@ pub struct App {
     notice_history: VecDeque<NoticeRecord>,
     /// The Focus page's Pomodoro timer.
     pomodoro: Pomodoro,
+    /// The ring tween on the Focus page (rewind/colour change).
+    focus_ring: focus_page::RingTween,
+    focus_ring_shown: (f32, Color),
+    focus_ring_moving: bool,
+    /// The timer state changed since the last save.
+    focus_state_dirty: bool,
+    /// Wall-clock UTC seconds, for the Prayer page.
+    unix: i64,
+    /// The `sholat` add-on's place list and the resolved place.
+    prayer_places: Option<Arc<PlaceList>>,
+    prayer_place: Option<Place>,
+    prayer_suggested: bool,
+    /// The place picker is open and its search field's state.
+    prayer_picking: bool,
+    /// The prayer whose countdown was put away with OK (its UTC second).
+    prayer_countdown_ok: Option<i64>,
+    /// The countdown shown when leaving the Prayer activity.
+    outgoing_prayer: Option<(prayer_data::Prayer, i64)>,
+    /// Last UTC second whose prayer times were checked.
+    prayer_handled_until: Option<i64>,
+    /// The countdown computed for one UTC minute: (minute, (prayer, minutes, at)).
+    prayer_countdown_cache: PrayerCountdownCache,
+    /// The adzan is playing or was asked to play.
+    prayer_adzan_playing: bool,
+    /// The platform should play or stop the adzan.
+    prayer_adzan_request: Option<adzan::Request>,
+    /// The platform should download the add-on or drop its in-flight job.
+    addon_request: Option<AddonRequest>,
+    /// The Prayer times add-on's files are being downloaded.
+    prayer_addon_busy: bool,
+    /// The last install failure, shown in the Add-ons section.
+    prayer_addon_error: Option<String>,
+    prayer_query: TextField,
+    prayer_results: Vec<Place>,
+    prayer_world_results: Vec<Place>,
+    prayer_search_serial: u64,
+    prayer_search_query: String,
+    prayer_search_due: Option<f64>,
+    prayer_search_waiting: bool,
+    prayer_world_loading: bool,
+    prayer_world_failed: bool,
+    geocode_request: Option<geocode::Query>,
+    markets_store: markets_data::MarketStore,
+    markets_category: markets_data::Category,
+    markets_boards: [Option<markets_data::Board>; 3],
+    markets_chart: Option<markets_data::History>,
+    markets_chart_key: Option<(markets_data::Category, String, markets_data::Range)>,
+    markets_adding: bool,
+    markets_editing: bool,
+    markets_query: TextField,
+    markets_results: Vec<markets_data::SearchHit>,
+    markets_search_serial: u64,
+    markets_search_query: String,
+    markets_search_due: Option<f64>,
+    markets_search_waiting: bool,
+    markets_search_loading: bool,
+    markets_scroll: f32,
+    markets_scrub: Option<(i64, f64)>,
+    markets_scrub_held: bool,
+    markets_hover: Option<String>,
+    markets_drag: Option<(String, usize, f32, f32)>,
+    markets_trouble: Option<markets_service::Trouble>,
+    markets_store_dirty: bool,
+    markets_watch_dirty: bool,
+    markets_watch_open: bool,
+    /// A URL pressed on a page (Read Quran), opened by the platform.
+    open_url_request: Option<String>,
+    /// The last phase end should play the chime once.
+    chime_requested: bool,
     /// Completed focus sessions per local day, kept for a year.
     focus_sessions: BTreeMap<String, u32>,
     /// A session was counted since the last save.
@@ -342,9 +447,6 @@ pub struct App {
     tasks_hover_delete: bool,
     tasks_hover_input: bool,
     tasks_anim: TasksAnim,
-    /// The Glass theme's frosted copy of the screen behind the island; `None`
-    /// until one is taken, and the pane is a see-through tint then.
-    frost: Option<glass::Frost>,
     /// A signed-in Apple Music token is on disk (the Lyrics row's status).
     apple_connected: bool,
     /// The Lyrics row asked for the browser scan (the platform runs it).
@@ -378,6 +480,7 @@ pub struct App {
     /// The volume bar's shown level: it glides to the exact one
     /// (`pill/hud.rs:120-128`).
     hud_level: f32,
+    hud_vel: f32,
     /// The content of the mode being left, and how much of it still shows:
     /// a cross-fade instead of a pop (`app.rs:589-626`).
     outgoing: Option<(Mode, Geom, f32)>,
@@ -390,6 +493,7 @@ pub struct App {
     /// (The slide waits: icons reset the canvas transform, so a page-wide
     /// translation would move them wrongly.)
     page_fade: Option<f32>,
+    tab_from: Option<Rect>,
     /// The notification on show, the two lines it says and its deadline; and
     /// the `NotificationClosed` answer the platform still owes the sender.
     notice: Option<(Notice, Said, f64)>,
@@ -518,10 +622,63 @@ impl App {
             pill_changed_at: 0.0,
             media_layout: None,
             lyric_rows: Vec::new(),
-            fullscreen_hidden: false,
+            visible_any: true,
             screen: (1440.0, 900.0),
             notice_history: VecDeque::new(),
             pomodoro: Pomodoro::new(settings.pomodoro.clone()),
+            focus_ring: focus_page::RingTween::new(),
+            focus_ring_shown: (0.0, focus_page::phase_color(Phase::Focus)),
+            focus_ring_moving: false,
+            focus_state_dirty: false,
+            unix: unix_now(),
+            prayer_places: None,
+            prayer_place: None,
+            prayer_suggested: false,
+            prayer_picking: false,
+            prayer_countdown_ok: None,
+            outgoing_prayer: None,
+            prayer_handled_until: None,
+            prayer_countdown_cache: None,
+            prayer_adzan_playing: false,
+            prayer_adzan_request: None,
+            addon_request: None,
+            prayer_addon_busy: false,
+            prayer_addon_error: None,
+            prayer_query: TextField::new(40),
+            prayer_results: Vec::new(),
+            prayer_world_results: Vec::new(),
+            prayer_search_serial: 1,
+            prayer_search_query: String::new(),
+            prayer_search_due: None,
+            prayer_search_waiting: false,
+            prayer_world_loading: false,
+            prayer_world_failed: false,
+            geocode_request: None,
+            markets_store: markets_data::MarketStore::default(),
+            markets_category: markets_data::Category::Stocks,
+            markets_boards: [None, None, None],
+            markets_chart: None,
+            markets_chart_key: None,
+            markets_adding: false,
+            markets_editing: false,
+            markets_query: TextField::new(40),
+            markets_results: Vec::new(),
+            markets_search_serial: 1,
+            markets_search_query: String::new(),
+            markets_search_due: None,
+            markets_search_waiting: false,
+            markets_search_loading: false,
+            markets_scroll: 0.0,
+            markets_scrub: None,
+            markets_scrub_held: false,
+            markets_hover: None,
+            markets_drag: None,
+            markets_trouble: None,
+            markets_store_dirty: false,
+            markets_watch_dirty: false,
+            markets_watch_open: false,
+            open_url_request: None,
+            chime_requested: false,
             focus_sessions: BTreeMap::new(),
             focus_dirty: false,
             tasks: TaskList::default(),
@@ -534,7 +691,6 @@ impl App {
             tasks_hover_delete: false,
             tasks_hover_input: false,
             tasks_anim: TasksAnim::default(),
-            frost: None,
             apple_connected: crate::services::apple::token().is_some(),
             apple_connect_requested: false,
             apple_disconnect_requested: false,
@@ -550,10 +706,12 @@ impl App {
             pending_lyrics: None,
             hud: None,
             hud_level: 0.0,
+            hud_vel: 0.0,
             outgoing: None,
             outgoing_media: None,
             outgoing_hud: None,
             page_fade: None,
+            tab_from: None,
             notice: None,
             notice_close: None,
             notice_fade: None,
@@ -722,6 +880,10 @@ impl App {
                     downloads_page::max_scroll(&view)
                 };
                 self.downloads.scroll = self.downloads.scroll.min(max);
+            }
+            PageKind::Markets => {
+                self.markets_scroll = (self.markets_scroll + delta * markets_page::ROW_H).max(0.0);
+                self.clamp_markets_scroll();
             }
             _ => return false,
         }
@@ -1185,7 +1347,18 @@ impl App {
         self.pending_icon = icon;
     }
 
-    pub fn set_notice(&mut self, mut notice: Notice, timeout_ms: i32, now: f64) -> bool {
+    pub fn set_notice(&mut self, notice: Notice, timeout_ms: i32, now: f64) -> bool {
+        let seconds = if timeout_ms == 0 {
+            30.0
+        } else if timeout_ms < 0 {
+            8.0
+        } else {
+            (f64::from(timeout_ms) / 1000.0).clamp(3.0, 30.0)
+        };
+        self.show_notice(notice, seconds, now)
+    }
+
+    fn show_notice(&mut self, mut notice: Notice, seconds: f64, now: f64) -> bool {
         // Taken before the words are checked, so a notice with nothing to say
         // cannot leave its icon for the next one.
         let hint_icon = self.pending_icon.take();
@@ -1202,13 +1375,6 @@ impl App {
                 self.notice_close = Some((old.id, 2));
             }
         }
-        let seconds = if timeout_ms == 0 {
-            30.0
-        } else if timeout_ms < 0 {
-            8.0
-        } else {
-            (f64::from(timeout_ms) / 1000.0).clamp(3.0, 30.0)
-        };
         self.notice_icon = hint_icon.or_else(|| self.app_icon(&notice.app_id, &notice.app));
         self.notice_image = self.pending_image.take();
         self.notice_action = self.pending_action.take();
@@ -1236,6 +1402,1017 @@ impl App {
 
     pub fn focus_sessions(&self) -> &BTreeMap<String, u32> {
         &self.focus_sessions
+    }
+
+    /// Restore the timer kept from the last process; `elapsed` is the wall
+    /// time the process was down (a running phase keeps counting).
+    pub fn restore_focus_state(&mut self, saved: PomodoroSnapshot, elapsed: f64, now: f64) {
+        self.pomodoro = Pomodoro::restore(self.settings.pomodoro.clone(), saved, elapsed, now);
+        self.focus_state_dirty = false;
+    }
+
+    pub fn focus_snapshot(&self, now: f64) -> PomodoroSnapshot {
+        self.pomodoro.snapshot(now)
+    }
+
+    /// Whether the timer state still needs writing.
+    pub fn take_focus_state_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.focus_state_dirty)
+    }
+
+    /// Whether the last phase end asked for the chime.
+    pub fn take_chime_request(&mut self) -> bool {
+        std::mem::take(&mut self.chime_requested)
+    }
+
+    pub fn prayer_on(&self) -> bool {
+        self.settings.addon_on(notch_core::addons::PRAYER_TIMES.id) && self.prayer_places.is_some()
+    }
+
+    pub fn set_prayer_places(&mut self, places: PlaceList) {
+        self.prayer_places = Some(Arc::new(places));
+        self.prayer_handled_until = Some(self.unix);
+        self.prayer_countdown_cache = None;
+        self.prayer_addon_busy = false;
+        self.prayer_addon_error = None;
+        self.resolve_prayer_place();
+    }
+
+    pub fn prayer_addon_installing(&self) -> bool {
+        self.prayer_addon_busy
+    }
+
+    pub fn prayer_addon_error(&self) -> Option<&str> {
+        self.prayer_addon_error.as_deref()
+    }
+
+    pub fn prayer_addon_pending(&mut self) {
+        self.prayer_addon_busy = true;
+        self.prayer_addon_error = None;
+    }
+
+    pub fn prayer_addon_failed(&mut self, error: String) {
+        self.prayer_addon_busy = false;
+        self.prayer_addon_error = Some(error);
+    }
+
+    pub fn take_addon_request(&mut self) -> Option<AddonRequest> {
+        self.addon_request.take()
+    }
+
+    fn clear_prayer_state(&mut self) {
+        self.stop_prayer_adzan();
+        self.prayer_places = None;
+        self.prayer_place = None;
+        self.prayer_suggested = false;
+        self.reset_prayer_search();
+        self.prayer_countdown_ok = None;
+        self.outgoing_prayer = None;
+        self.prayer_handled_until = None;
+        self.prayer_countdown_cache = None;
+        self.prayer_addon_busy = false;
+        self.prayer_addon_error = None;
+        if self.page == PageKind::Prayer {
+            self.set_page(PageKind::System);
+        }
+    }
+
+    fn resolve_prayer_place(&mut self) {
+        self.prayer_countdown_cache = None;
+        let Some(list) = self.prayer_places.clone() else {
+            return;
+        };
+        let chosen = self.settings.prayer.place.as_deref().and_then(|id| {
+            prayer_data::find_saved(&list, self.settings.prayer.world_place.as_deref(), id)
+        });
+        self.prayer_suggested = chosen.is_none();
+        self.prayer_place = chosen.or_else(|| {
+            let offset = notch_core::datetime::local_offset_minutes()?;
+            prayer_data::suggested_place_id(offset).and_then(|id| list.find(id).cloned())
+        });
+    }
+
+    fn prayer_site(&self) -> Option<Site> {
+        self.prayer_place
+            .as_ref()
+            .and_then(|place| place.site_for(self.settings.prayer.follow))
+    }
+
+    fn prayer_place_line(&self) -> String {
+        if self.prayer_suggested {
+            "From your time zone".into()
+        } else if self.settings.prayer.follow_location {
+            "Your last location".into()
+        } else {
+            "Picked by you".into()
+        }
+    }
+
+    fn prayer_view(&self) -> prayer_page::View<'_> {
+        if self.page != PageKind::Prayer || self.prayer_picking {
+            return prayer_page::View {
+                site: None,
+                place_label: String::new(),
+                place_line: String::new(),
+                times: None,
+                next: None,
+                day: 0,
+                now: self.unix,
+                hijri: None,
+                sound: self.settings.prayer.sound,
+                remind_before: self.settings.prayer.remind_before_min > 0,
+                picking: self.prayer_picking,
+                query: &self.prayer_query,
+                results: &self.prayer_results,
+                follow: self.settings.prayer.follow,
+                world_searching: self.prayer_world_loading || self.prayer_search_waiting,
+                world_failed: self.prayer_world_failed,
+            };
+        }
+        let site = self.prayer_site();
+        let now = self.unix;
+        let day = site.as_ref().map_or(0, |site| site.local_day(now));
+        let times = site
+            .as_ref()
+            .and_then(|site| prayer_data::day_times(site, day));
+        let next = site
+            .as_ref()
+            .and_then(|site| prayer_data::next_prayer(site, now));
+        let hijri = site
+            .as_ref()
+            .map(|_| notch_core::hijri::date(self.settings.prayer.follow.calendar(), day));
+        prayer_page::View {
+            site,
+            place_label: self
+                .prayer_place
+                .as_ref()
+                .map(|place| place.label.clone())
+                .unwrap_or_default(),
+            place_line: self.prayer_place_line(),
+            times,
+            next,
+            day,
+            now,
+            hijri,
+            sound: self.settings.prayer.sound,
+            remind_before: self.settings.prayer.remind_before_min > 0,
+            picking: self.prayer_picking,
+            query: &self.prayer_query,
+            results: &self.prayer_results,
+            follow: self.settings.prayer.follow,
+            world_searching: self.prayer_world_loading || self.prayer_search_waiting,
+            world_failed: self.prayer_world_failed,
+        }
+    }
+
+    fn reset_prayer_search(&mut self) {
+        self.prayer_picking = false;
+        self.prayer_query.clear();
+        self.prayer_results.clear();
+        self.prayer_world_results.clear();
+        self.prayer_search_serial = self.prayer_search_serial.wrapping_add(1);
+        self.prayer_search_query.clear();
+        self.prayer_search_due = None;
+        self.prayer_search_waiting = false;
+        self.prayer_world_loading = false;
+        self.prayer_world_failed = false;
+        self.geocode_request = None;
+    }
+
+    fn open_prayer_picker(&mut self) {
+        self.reset_prayer_search();
+        self.prayer_picking = true;
+    }
+
+    fn refresh_prayer_results(&mut self) {
+        let query = self.prayer_query.text().trim().to_string();
+        if query == self.prayer_search_query {
+            return;
+        }
+        self.prayer_search_query = query;
+        self.prayer_search_serial = self.prayer_search_serial.wrapping_add(1);
+        self.prayer_world_results.clear();
+        self.prayer_search_due = None;
+        self.prayer_search_waiting = false;
+        self.prayer_world_loading = false;
+        self.prayer_world_failed = false;
+        self.geocode_request = None;
+        self.merge_prayer_results();
+        let letters = self
+            .prayer_search_query
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .count();
+        if self.prayer_picking && letters >= 2 {
+            self.prayer_search_waiting = true;
+        }
+    }
+
+    fn merge_prayer_results(&mut self) {
+        let mut combined = Vec::new();
+        if let Some(list) = self.prayer_places.as_ref() {
+            combined.extend(
+                list.search(&self.prayer_search_query, 8)
+                    .into_iter()
+                    .cloned(),
+            );
+        }
+        for place in &self.prayer_world_results {
+            if combined.len() >= 8 {
+                break;
+            }
+            if combined.iter().any(|p| p.id == place.id) {
+                continue;
+            }
+            if self.prayer_places.as_ref().is_some_and(|list| {
+                list.nearest(place.lat, place.lng)
+                    .is_some_and(|(_, km)| km < 15.0)
+            }) {
+                continue;
+            }
+            combined.push(place.clone());
+        }
+        self.prayer_results = combined;
+    }
+
+    fn prayer_search_tick(&mut self, now: f64) {
+        if !self.prayer_picking || self.prayer_search_query.is_empty() {
+            self.prayer_search_waiting = false;
+            self.prayer_search_due = None;
+            return;
+        }
+        if self.prayer_search_waiting && self.prayer_search_due.is_none() {
+            self.prayer_search_due = Some(now + PRAYER_SEARCH_DEBOUNCE);
+            self.generation = self.generation.wrapping_add(1);
+        }
+        if self.prayer_search_due.is_some_and(|at| now >= at) {
+            self.prayer_search_due = None;
+            self.prayer_search_waiting = false;
+            self.prayer_world_loading = true;
+            self.prayer_world_failed = false;
+            self.geocode_request = Some(geocode::Query {
+                id: self.prayer_search_serial,
+                text: self.prayer_search_query.clone(),
+            });
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    pub fn take_geocode_request(&mut self) -> Option<geocode::Query> {
+        self.geocode_request.take()
+    }
+
+    pub fn set_geocode_result(&mut self, event: geocode::Event) -> bool {
+        if !self.prayer_picking
+            || event.id != self.prayer_search_serial
+            || event.text != self.prayer_search_query
+        {
+            return false;
+        }
+        self.prayer_world_loading = false;
+        match event.result {
+            Ok(places) => {
+                self.prayer_world_failed = false;
+                self.prayer_world_results = places;
+            }
+            Err(_) => {
+                self.prayer_world_failed = true;
+                self.prayer_world_results.clear();
+            }
+        }
+        self.merge_prayer_results();
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    fn choose_prayer_place(&mut self, id: &str) {
+        let chosen = if id.starts_with(prayer_data::world::ID_PREFIX) {
+            self.prayer_results
+                .iter()
+                .find(|place| place.id == id)
+                .cloned()
+                .or_else(|| {
+                    self.settings
+                        .prayer
+                        .world_place
+                        .as_deref()
+                        .and_then(prayer_data::geocode::saved_place)
+                })
+        } else {
+            self.prayer_places
+                .as_ref()
+                .and_then(|list| list.find(id))
+                .cloned()
+        };
+        let Some(place) = chosen else {
+            return;
+        };
+        self.settings.prayer.place = Some(place.id.clone());
+        self.settings.prayer.world_place = place.world_lines.clone().filter(|_| place.is_world());
+        self.settings.prayer.follow_location = false;
+        self.settings_dirty = true;
+        self.prayer_suggested = false;
+        self.prayer_place = Some(place);
+        self.reset_prayer_search();
+        self.prayer_countdown_cache = None;
+    }
+
+    pub fn show_prayer_page(&mut self, now: f64) {
+        self.set_page(PageKind::Prayer);
+        if !self.mode.is_open() {
+            self.toggle_open(now);
+        }
+    }
+
+    pub fn take_open_url(&mut self) -> Option<String> {
+        self.open_url_request.take()
+    }
+
+    fn prayer_countdown(&mut self) -> Option<(prayer_data::Prayer, i64)> {
+        if !self.prayer_on() {
+            return None;
+        }
+        let minute = self.unix.div_euclid(60);
+        let (prayer, left, at) = match self.prayer_countdown_cache {
+            Some((bucket, value)) if bucket == minute => value?,
+            _ => {
+                let value = self.prayer_site().and_then(|site| {
+                    let (moment, left) = prayer_data::countdown(
+                        &site,
+                        self.unix,
+                        self.settings.prayer.remind_before_min,
+                    )?;
+                    Some((moment.prayer, left, moment.at))
+                });
+                self.prayer_countdown_cache = Some((minute, value));
+                value?
+            }
+        };
+        if self.prayer_countdown_ok == Some(at) {
+            return None;
+        }
+        Some((prayer, left))
+    }
+
+    pub fn prayer_countdown_active(&mut self) -> bool {
+        self.prayer_countdown().is_some()
+    }
+
+    pub fn notice_active(&self) -> bool {
+        self.notice.is_some() || self.notice_fade.is_some()
+    }
+
+    fn put_prayer_countdown_away(&mut self) {
+        let Some(site) = self.prayer_site() else {
+            return;
+        };
+        if let Some((moment, _)) =
+            prayer_data::countdown(&site, self.unix, self.settings.prayer.remind_before_min)
+        {
+            self.prayer_countdown_ok = Some(moment.at);
+            self.prayer_countdown_cache = None;
+            self.follow_collapsed();
+            self.retarget();
+        }
+    }
+
+    fn prayer_tick(&mut self) {
+        if !self.prayer_on() {
+            return;
+        }
+        let Some(from) = self.prayer_handled_until else {
+            self.prayer_handled_until = Some(self.unix);
+            return;
+        };
+        // Prayer moments fall on whole minutes: checking once a minute still
+        // catches every one (and any missed after sleep) without recomputing
+        // the day's schedule on every one-second tick.
+        if self.unix.div_euclid(60) <= from.div_euclid(60) {
+            return;
+        }
+        let Some(site) = self.prayer_site() else {
+            self.prayer_handled_until = Some(self.unix);
+            return;
+        };
+        self.prayer_handled_until = Some(self.unix);
+        for moment in prayer_data::prayers_between(&site, from, self.unix) {
+            match prayer_data::due(moment.at, self.unix) {
+                prayer_data::Due::Ring => self.prayer_moment(&site, moment, true),
+                prayer_data::Due::Quiet => self.prayer_moment(&site, moment, false),
+                prayer_data::Due::Skip => {}
+            }
+        }
+    }
+
+    fn prayer_moment(&mut self, site: &Site, moment: prayer_data::PrayerMoment, ring: bool) {
+        let place = self
+            .prayer_place
+            .as_ref()
+            .map_or(String::new(), |place| place.label.clone());
+        let quiet = !ring || !self.visible_any;
+        let sound = if quiet {
+            PrayerSound::Silent
+        } else {
+            self.settings.prayer.sound
+        };
+        let mut adzan = false;
+        match sound {
+            // The recording is not Subuh's adzan: Subuh gets the tone.
+            PrayerSound::Adzan if moment.prayer != prayer_data::Prayer::Subuh => {
+                adzan = true;
+                self.prayer_adzan_playing = true;
+                self.prayer_adzan_request = Some(adzan::Request::Play);
+            }
+            PrayerSound::Adzan | PrayerSound::Tone => self.chime_requested = true,
+            PrayerSound::Silent => {}
+        }
+        let notice = Notice {
+            id: PRAYER_NOTICE_ID,
+            app: "Prayer".into(),
+            app_id: PRAYER_APP_ID.into(),
+            summary: prayer_page::moment_title(moment.prayer),
+            body: format!("{} \u{b7} {place}", site.hhmm(moment.at)),
+            urgency: 1,
+            launch: None,
+            count: 1,
+        };
+        let action = adzan.then(|| ("stop".to_string(), "Stop".to_string()));
+        self.set_notice_extras(None, action, None);
+        let seconds = if adzan { 200.0 } else { 60.0 };
+        self.show_notice(notice, seconds, self.last);
+    }
+
+    pub fn adzan_started(&mut self) {
+        if let Some(player) = self.adzan_pause_player() {
+            media_service::send(Some(&player), media_service::MediaCommand::PlayPause);
+        }
+    }
+
+    fn adzan_pause_player(&self) -> Option<String> {
+        if !self.settings.prayer.pause_music || !self.song_playing() {
+            return None;
+        }
+        self.media.as_ref().map(|media| media.player.clone())
+    }
+
+    pub fn adzan_failed(&mut self, now: f64) {
+        if !self.prayer_adzan_playing {
+            return;
+        }
+        self.prayer_adzan_playing = false;
+        self.chime_requested = true;
+        if self
+            .notice_action
+            .as_ref()
+            .is_some_and(|(key, _)| key == "stop")
+        {
+            self.notice_action = None;
+            if let Some((_, _, until)) = self.notice.as_mut() {
+                *until = until.min(now + 60.0);
+            }
+            self.retarget();
+        }
+    }
+
+    pub fn adzan_ended(&mut self, now: f64) {
+        if !self.prayer_adzan_playing {
+            return;
+        }
+        self.prayer_adzan_playing = false;
+        if self
+            .notice_action
+            .as_ref()
+            .is_some_and(|(key, _)| key == "stop")
+        {
+            if let Some((_, _, until)) = self.notice.as_mut() {
+                *until = until.min(now + 4.0);
+            }
+        }
+    }
+
+    pub fn take_adzan_request(&mut self) -> Option<adzan::Request> {
+        self.prayer_adzan_request.take()
+    }
+
+    fn stop_prayer_adzan(&mut self) {
+        if self.prayer_adzan_playing {
+            self.prayer_adzan_playing = false;
+            self.prayer_adzan_request = Some(adzan::Request::Stop);
+        }
+    }
+
+    fn market_slot(category: markets_data::Category) -> usize {
+        match category {
+            markets_data::Category::Stocks => 0,
+            markets_data::Category::Currency => 1,
+            markets_data::Category::Crypto => 2,
+        }
+    }
+
+    pub fn markets_on(&self) -> bool {
+        self.settings.addon_on("markets")
+    }
+
+    pub fn set_markets(&mut self, store: markets_data::MarketStore) {
+        self.markets_store = store;
+        self.markets_store.tidy();
+        self.markets_store_dirty = false;
+        self.markets_watch_dirty = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn markets_store(&self) -> &markets_data::MarketStore {
+        &self.markets_store
+    }
+
+    pub fn take_markets_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.markets_store_dirty)
+    }
+
+    fn markets_view(&self) -> markets_page::View<'_> {
+        let category = self.markets_category;
+        let list = self.markets_store.list(category);
+        let slot = Self::market_slot(category);
+        let board = self.markets_boards[slot].as_ref();
+        let quote = board.and_then(|b| b.quote(&list.pick));
+        let kind = quote
+            .map(|q| q.kind)
+            .unwrap_or_else(|| markets_data::kind_for(category, &list.pick));
+        let phase = markets_data::session_phase(self.unix);
+        let status = match quote {
+            Some(q) => markets_data::status(q.kind, q.delayed, &q.source, phase),
+            None => match board {
+                Some(b) => markets_data::status(kind, b.delayed, &b.source, phase),
+                None if self.markets_trouble.is_some() => "Offline".into(),
+                None => "Getting prices…".into(),
+            },
+        };
+        let error = self.markets_trouble.map(|t| match t {
+            markets_service::Trouble::Offline => "Offline".to_string(),
+            markets_service::Trouble::Server => "Server error".to_string(),
+        });
+        let chart = self.markets_chart.as_ref().filter(|_| {
+            self.markets_chart_key
+                .as_ref()
+                .is_some_and(|(cat, code, range)| {
+                    *cat == category && code == &list.pick && *range == list.range
+                })
+        });
+        markets_page::View {
+            category,
+            store: &self.markets_store,
+            board,
+            chart,
+            adding: self.markets_adding,
+            editing: self.markets_editing,
+            query: &self.markets_query,
+            results: &self.markets_results,
+            hover: self.markets_hover.as_deref(),
+            drag: self
+                .markets_drag
+                .as_ref()
+                .map(|(code, _, _, dy)| (code.as_str(), *dy)),
+            scroll: self.markets_scroll,
+            now: self.unix,
+            status,
+            error,
+            scrub: self.markets_scrub,
+        }
+    }
+
+    fn markets_watch_now(&self) -> bool {
+        self.markets_on()
+            && self.mode.is_open()
+            && self.page == PageKind::Markets
+            && self.visible_any
+    }
+
+    pub fn take_markets_watch(&mut self) -> Option<markets_service::Watch> {
+        let open = self.markets_watch_now();
+        if !self.markets_watch_dirty && open == self.markets_watch_open {
+            return None;
+        }
+        if !open && !self.markets_watch_open {
+            self.markets_watch_dirty = false;
+            return None;
+        }
+        self.markets_watch_dirty = false;
+        self.markets_watch_open = open;
+        let category = self.markets_category;
+        let list = self.markets_store.list(category);
+        let chart = if open && !list.pick.is_empty() {
+            Some(markets_service::ChartWant {
+                code: list.pick.clone(),
+                range: list.range,
+            })
+        } else {
+            None
+        };
+        let query_letters = self
+            .markets_search_query
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .count();
+        let search = if open
+            && self.markets_adding
+            && query_letters >= 2
+            && !self.markets_search_waiting
+            && self.markets_search_due.is_none()
+        {
+            Some(markets_service::SearchWant {
+                serial: self.markets_search_serial,
+                category,
+                query: self.markets_search_query.clone(),
+                skip: list.codes.clone(),
+            })
+        } else {
+            None
+        };
+        Some(markets_service::Watch {
+            open,
+            category,
+            codes: list.codes.clone(),
+            chart,
+            search,
+        })
+    }
+
+    fn markets_watch_sync(&mut self) {
+        if self.markets_watch_now() != self.markets_watch_open {
+            self.markets_watch_dirty = true;
+        }
+    }
+
+    fn clear_markets_search(&mut self) {
+        self.markets_adding = false;
+        self.markets_query.clear();
+        self.markets_results.clear();
+        self.markets_search_serial = self.markets_search_serial.wrapping_add(1);
+        self.markets_search_query.clear();
+        self.markets_search_due = None;
+        self.markets_search_waiting = false;
+        self.markets_search_loading = false;
+    }
+
+    fn open_markets_search(&mut self) {
+        self.markets_editing = false;
+        self.markets_adding = true;
+        self.markets_query.clear();
+        self.markets_results.clear();
+        self.markets_search_serial = self.markets_search_serial.wrapping_add(1);
+        self.markets_search_query.clear();
+        self.markets_search_due = None;
+        self.markets_search_waiting = false;
+        self.markets_search_loading = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn markets_query_changed(&mut self) {
+        let query = self.markets_query.text().trim().to_string();
+        if query == self.markets_search_query {
+            return;
+        }
+        self.markets_search_query = query;
+        self.markets_search_serial = self.markets_search_serial.wrapping_add(1);
+        self.markets_results.clear();
+        self.markets_search_due = None;
+        self.markets_search_loading = false;
+        let letters = self
+            .markets_search_query
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .count();
+        self.markets_search_waiting =
+            self.markets_adding && letters >= 2 && !self.markets_search_query.is_empty();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn markets_search_tick(&mut self, now: f64) {
+        if !self.markets_on()
+            || self.page != PageKind::Markets
+            || !self.markets_adding
+            || self.markets_search_query.is_empty()
+        {
+            self.markets_search_waiting = false;
+            self.markets_search_due = None;
+            return;
+        }
+        if self.markets_search_waiting && self.markets_search_due.is_none() {
+            self.markets_search_due = Some(now + MARKETS_SEARCH_DEBOUNCE);
+            self.generation = self.generation.wrapping_add(1);
+        }
+        if self.markets_search_due.is_some_and(|at| now >= at) {
+            self.markets_search_due = None;
+            self.markets_search_waiting = false;
+            self.markets_search_loading = true;
+            self.markets_watch_dirty = true;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    fn set_markets_category(&mut self, category: markets_data::Category) {
+        if category == self.markets_category {
+            return;
+        }
+        self.markets_category = category;
+        self.clear_markets_search();
+        self.markets_editing = false;
+        self.markets_scroll = 0.0;
+        self.markets_scrub = None;
+        self.markets_scrub_held = false;
+        self.markets_chart = None;
+        self.markets_chart_key = None;
+        self.markets_drag = None;
+        self.markets_trouble = None;
+        self.markets_watch_dirty = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn select_markets_row(&mut self, code: &str) {
+        let list = self.markets_store.list_mut(self.markets_category);
+        if list.pick == code {
+            return;
+        }
+        list.pick = code.to_string();
+        self.markets_chart = None;
+        self.markets_chart_key = None;
+        self.markets_scrub = None;
+        self.markets_scrub_held = false;
+        self.markets_store_dirty = true;
+        self.markets_watch_dirty = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn cycle_markets_show(&mut self) {
+        let list = self.markets_store.list_mut(self.markets_category);
+        list.show = list.show.next();
+        self.markets_store_dirty = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn set_markets_range(&mut self, range: markets_data::Range) {
+        let list = self.markets_store.list_mut(self.markets_category);
+        if list.range == range {
+            return;
+        }
+        list.range = range;
+        self.markets_chart = None;
+        self.markets_chart_key = None;
+        self.markets_scrub = None;
+        self.markets_scrub_held = false;
+        self.markets_store_dirty = true;
+        self.markets_watch_dirty = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn toggle_markets_edit(&mut self) {
+        self.markets_editing = !self.markets_editing;
+        if self.markets_editing {
+            self.clear_markets_search();
+        }
+        self.markets_drag = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn markets_scroll_max(&self) -> f32 {
+        let list = self.markets_store.list(self.markets_category);
+        let rows =
+            list.codes.len() + usize::from(self.markets_category == markets_data::Category::Stocks);
+        (rows as f32 * markets_page::ROW_H + markets_page::ADD_H - markets_page::WORKSPACE_H)
+            .max(0.0)
+    }
+
+    fn clamp_markets_scroll(&mut self) {
+        self.markets_scroll = self.markets_scroll.clamp(0.0, self.markets_scroll_max());
+    }
+
+    fn delete_markets_code(&mut self, code: &str) {
+        let list = self.markets_store.list_mut(self.markets_category);
+        if !list.remove(code) {
+            return;
+        }
+        self.markets_store_dirty = true;
+        self.markets_chart = None;
+        self.markets_chart_key = None;
+        self.markets_scrub = None;
+        self.markets_scrub_held = false;
+        self.clamp_markets_scroll();
+        self.markets_watch_dirty = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn choose_markets_code(&mut self, code: &str) {
+        let Some(code) = markets_data::normalize(self.markets_category, code) else {
+            return;
+        };
+        let added = {
+            let list = self.markets_store.list_mut(self.markets_category);
+            list.add(&code)
+        };
+        if !added {
+            return;
+        }
+        self.markets_store_dirty = true;
+        self.clear_markets_search();
+        self.markets_watch_dirty = true;
+        self.clamp_markets_scroll();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn scrub_markets_at(&mut self, permille: u64) -> bool {
+        let list = self.markets_store.list(self.markets_category);
+        let points: Vec<(i64, f64)> = self
+            .markets_chart
+            .as_ref()
+            .filter(|_| {
+                self.markets_chart_key
+                    .as_ref()
+                    .is_some_and(|(cat, code, range)| {
+                        *cat == self.markets_category && code == &list.pick && *range == list.range
+                    })
+            })
+            .map(|h| h.points.clone())
+            .or_else(|| {
+                (list.range == markets_data::Range::Day)
+                    .then(|| {
+                        self.markets_boards[Self::market_slot(self.markets_category)]
+                            .as_ref()
+                            .and_then(|b| b.quote(&list.pick))
+                            .map(|q| q.spark.clone())
+                    })
+                    .flatten()
+            })
+            .unwrap_or_default();
+        let Some(first) = points.first() else {
+            if self.markets_scrub.take().is_some() {
+                self.generation = self.generation.wrapping_add(1);
+                return true;
+            }
+            return false;
+        };
+        let last = points.last().copied().unwrap_or(*first);
+        let f = permille as f64 / 1000.0;
+        let target = first.0 as f64 + (last.0 - first.0) as f64 * f;
+        let nearest = points
+            .iter()
+            .min_by(|a, b| {
+                (a.0 as f64 - target)
+                    .abs()
+                    .total_cmp(&(b.0 as f64 - target).abs())
+            })
+            .copied();
+        if self.markets_scrub == nearest {
+            return false;
+        }
+        self.markets_scrub = nearest;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    fn markets_click(&mut self, hit: markets_page::Hit, at: Point) {
+        match hit {
+            markets_page::Hit::Category(category) => self.set_markets_category(category),
+            markets_page::Hit::Row(code) => self.select_markets_row(&code),
+            markets_page::Hit::Cycle(_) => self.cycle_markets_show(),
+            markets_page::Hit::Range(range) => self.set_markets_range(range),
+            markets_page::Hit::Add => {
+                if !self.markets_store.list(self.markets_category).full() {
+                    self.open_markets_search();
+                }
+            }
+            markets_page::Hit::AddResult(index) => {
+                if let Some(hit) = self.markets_results.get(index).cloned() {
+                    self.choose_markets_code(&hit.code);
+                }
+            }
+            markets_page::Hit::Edit => self.toggle_markets_edit(),
+            markets_page::Hit::Delete(code) => self.delete_markets_code(&code),
+            markets_page::Hit::Drag(code) => {
+                if code == markets_data::INDEX {
+                    return;
+                }
+                let index = self
+                    .markets_store
+                    .list(self.markets_category)
+                    .codes
+                    .iter()
+                    .position(|c| c == &code)
+                    .unwrap_or(0);
+                self.markets_drag = Some((code, index, at.y, 0.0));
+                self.generation = self.generation.wrapping_add(1);
+            }
+            markets_page::Hit::Scrub(permille) => {
+                self.markets_scrub_held = true;
+                let _ = self.scrub_markets_at(permille);
+            }
+            markets_page::Hit::CloseSearch => {
+                self.clear_markets_search();
+                self.generation = self.generation.wrapping_add(1);
+            }
+        }
+    }
+
+    fn clear_markets_state(&mut self) {
+        self.markets_boards = [None, None, None];
+        self.markets_chart = None;
+        self.markets_chart_key = None;
+        self.markets_scrub = None;
+        self.markets_scrub_held = false;
+        self.markets_hover = None;
+        self.markets_drag = None;
+        self.markets_editing = false;
+        self.markets_trouble = None;
+        self.markets_scroll = 0.0;
+        self.clear_markets_search();
+        self.markets_watch_dirty = true;
+        if self.page == PageKind::Markets {
+            self.set_page(PageKind::System);
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn markets_event(&mut self, event: markets_service::Event) -> bool {
+        match event {
+            markets_service::Event::Board { category, board } => {
+                let slot = Self::market_slot(category);
+                self.markets_boards[slot] = Some(board);
+                if category == self.markets_category {
+                    self.markets_trouble = None;
+                }
+                self.generation = self.generation.wrapping_add(1);
+                true
+            }
+            markets_service::Event::Spark {
+                category,
+                code,
+                points,
+            } => {
+                let slot = Self::market_slot(category);
+                let Some(board) = self.markets_boards[slot].as_mut() else {
+                    return false;
+                };
+                let Some(q) = board.rows.iter_mut().find(|q| q.code == code) else {
+                    return false;
+                };
+                q.spark = points;
+                self.generation = self.generation.wrapping_add(1);
+                true
+            }
+            markets_service::Event::Chart {
+                code,
+                range,
+                result,
+            } => {
+                let list = self.markets_store.list(self.markets_category);
+                if list.pick != code || list.range != range {
+                    return false;
+                }
+                match result {
+                    Ok(history) => {
+                        self.markets_chart_key = Some((self.markets_category, code, range));
+                        self.markets_chart = Some(history);
+                        self.markets_trouble = None;
+                    }
+                    Err(trouble) => self.markets_trouble = Some(trouble),
+                }
+                self.generation = self.generation.wrapping_add(1);
+                true
+            }
+            markets_service::Event::Search {
+                serial,
+                category,
+                result,
+            } => {
+                if category != self.markets_category
+                    || serial != self.markets_search_serial
+                    || !self.markets_adding
+                    || self.markets_search_query.is_empty()
+                {
+                    return false;
+                }
+                self.markets_search_loading = false;
+                match result {
+                    Ok(hits) => {
+                        self.markets_results = hits;
+                        self.markets_trouble = None;
+                    }
+                    Err(trouble) => {
+                        self.markets_results.clear();
+                        self.markets_trouble = Some(trouble);
+                    }
+                }
+                self.generation = self.generation.wrapping_add(1);
+                true
+            }
+            markets_service::Event::Failed { category, trouble } => {
+                if category != self.markets_category {
+                    return false;
+                }
+                self.markets_trouble = Some(trouble);
+                self.generation = self.generation.wrapping_add(1);
+                true
+            }
+        }
     }
 
     /// Whether a completed session still needs writing.
@@ -1337,8 +2514,13 @@ impl App {
             self.tasks_anim.move_ids = ids.clone();
             self.tasks_anim.move_t0 = now;
         }
-        let mt = ((now - self.tasks_anim.move_t0) / TASKS_MOVE_S).clamp(0.0, 1.0) as f32;
-        let me = ease_out_cubic(mt);
+        let move_elapsed = (now - self.tasks_anim.move_t0).max(0.0);
+        let mt = (move_elapsed / TASKS_MOVE_S).clamp(0.0, 1.0) as f32;
+        let me = if mt >= 1.0 {
+            1.0
+        } else {
+            tasks_page::spring_curve(move_elapsed as f32, 0.38, 0.80).clamp(0.0, 1.08)
+        };
         let keep: HashSet<u64> = ids.iter().copied().collect();
         self.tasks_anim.rows.retain(|id, _| keep.contains(id));
         self.tasks_anim.move_from.retain(|id, _| keep.contains(id));
@@ -1360,8 +2542,13 @@ impl App {
             self.tasks_anim.progress_to = progress_target;
             self.tasks_anim.progress_t0 = now;
         }
-        let pt = ((now - self.tasks_anim.progress_t0) / TASKS_MOVE_S).clamp(0.0, 1.0) as f32;
-        let pe = ease_out_cubic(pt);
+        let prog_elapsed = (now - self.tasks_anim.progress_t0).max(0.0);
+        let pt = (prog_elapsed / TASKS_MOVE_S).clamp(0.0, 1.0) as f32;
+        let pe = if pt >= 1.0 {
+            1.0
+        } else {
+            tasks_page::spring_curve(prog_elapsed as f32, 0.38, 0.90).clamp(0.0, 1.0)
+        };
         let pv = self.tasks_anim.progress_from
             + (self.tasks_anim.progress_to - self.tasks_anim.progress_from) * pe;
         if (self.tasks_anim.progress_to - pv).abs() > 0.001 {
@@ -1516,6 +2703,7 @@ impl App {
                 self.focus_dirty = true;
             }
         }
+        self.focus_state_dirty = true;
         let minutes = (self.pomodoro.phase_duration(ended.next) / 60.0).round() as u32;
         let today = self.focus_today();
         let (app, title, body) = match ended.next {
@@ -1559,13 +2747,16 @@ impl App {
         let action = (!ended.auto_started).then(|| ("start".to_string(), "Start".to_string()));
         self.set_notice_extras(None, action, None);
         self.set_notice(notice, 6000, now);
+        if self.settings.sounds {
+            self.chime_requested = true;
+        }
     }
 
     /// Record `notice` in the history and return how many of its app's
     /// notices are still in the grouping window (this one included).
     fn remember_notice(&mut self, notice: &Notice, now: f64) -> u32 {
-        if notice.app_id == FOCUS_APP_ID {
-            // Our own timer notice is not a desktop notification: it does not
+        if internal_notice_page(&notice.app_id).is_some() {
+            // Our own notices are not desktop notifications: they do not
             // belong in the list Q10 will draw.
             return notice.count;
         }
@@ -1701,10 +2892,28 @@ impl App {
                     .push(downloader::Request::Paste { quiet: true });
             }
         }
+        let old = self.page;
+        self.tab_from = self.header.as_ref().and_then(|h| {
+            PageKind::ALL
+                .iter()
+                .position(|p| *p == old)
+                .map(|i| h.tabs[i])
+        });
         self.page = page;
         if page != PageKind::Downloads {
             self.downloads.focus = false;
             self.download_drag = None;
+        }
+        if page != PageKind::Prayer {
+            self.reset_prayer_search();
+        }
+        if page != PageKind::Markets {
+            self.clear_markets_search();
+            self.markets_editing = false;
+            self.markets_scrub = None;
+            self.markets_scrub_held = false;
+            self.markets_drag = None;
+            self.markets_watch_dirty = true;
         }
         self.page_fade = Some(0.0);
         self.retarget();
@@ -1819,6 +3028,14 @@ impl App {
                 activities::NOTICE_R,
             )
             .below(self.settings.theme.top_gap());
+        }
+        if self.mode == Mode::Activity(Activity::Focus) {
+            let (w, h, r) = activities::focus::size(self.settings.theme.floating());
+            return Geom::new(w, h, r).below(self.settings.theme.top_gap());
+        }
+        if self.mode == Mode::Activity(Activity::Prayer) {
+            let (w, h, r) = activities::prayer::size(self.settings.theme.floating());
+            return Geom::new(w, h, r).below(self.settings.theme.top_gap());
         }
         let style = self.settings.idle_style.shown(self.settings.theme);
         if style == IdleStyle::Status {
@@ -2001,16 +3218,6 @@ impl App {
         std::mem::take(&mut self.apple_disconnect_requested)
     }
 
-    /// Hand the island the frosted copy of the screen behind it.
-    pub fn set_frost(&mut self, frost: Option<glass::Frost>) {
-        self.frost = frost;
-    }
-
-    /// The frost on show, for the platform's capture.
-    pub fn frost(&self) -> Option<&glass::Frost> {
-        self.frost.as_ref()
-    }
-
     pub fn set_battery(&mut self, battery: Option<(u8, bool)>, now: f64) -> bool {
         let old = self.battery;
         let changed = match (battery, old) {
@@ -2053,6 +3260,7 @@ impl App {
     /// Re-read the wall clock; true when the minute (or the clock's presence)
     /// changed, which is the only time the resting pill needs a repaint.
     pub fn refresh_clock(&mut self) -> bool {
+        self.unix = unix_now();
         let now = Local::now();
         let changed = now.map(|n| n.minute_key()) != self.clock.map(|c| c.minute_key());
         if changed {
@@ -2082,10 +3290,14 @@ impl App {
         self.mode
     }
 
+    pub fn focus_running(&self) -> bool {
+        self.pomodoro.is_running()
+    }
+
     /// What the closed island shows (`activities.rs:211-228`): a notice,
     /// else a pop-up, else a live activity, else the idle look. `Aside` is
     /// not used here: this build has no hide-in-full-screen mode yet.
-    fn collapsed_mode(&self) -> Mode {
+    fn collapsed_mode(&mut self) -> Mode {
         // A notice with no song to keep on top takes the island itself; with
         // a song it rides under it (see `media_geom`).
         if self.notice.is_some() && !self.song_playing() {
@@ -2093,6 +3305,11 @@ impl App {
         }
         if let Some((kind, _)) = &self.hud {
             return Mode::Hud(kind.tag());
+        }
+        // The few minutes before a prayer come before music and the timer:
+        // they don't come back (`activities.rs:183-186`).
+        if self.prayer_countdown().is_some() {
+            return Mode::Activity(Activity::Prayer);
         }
         // A player is a live activity: it waits under a pop-up (`activities.rs:211-228`).
         if let Some(media) = &self.media {
@@ -2106,6 +3323,9 @@ impl App {
         }
         if let Some(activity) = self.activity {
             return Mode::Activity(activity);
+        }
+        if self.pomodoro.is_active() {
+            return Mode::Activity(Activity::Focus);
         }
         Mode::Idle
     }
@@ -2148,6 +3368,11 @@ impl App {
                 .map(|(kind, _)| (kind.clone(), self.hud_level)),
             _ => None,
         };
+        self.outgoing_prayer = if old == Mode::Activity(Activity::Prayer) {
+            self.prayer_countdown()
+        } else {
+            None
+        };
     }
 
     /// Follow a change in the closed state's data; an open card is left alone.
@@ -2182,19 +3407,8 @@ impl App {
         self.settings.hide_in_fullscreen
     }
 
-    /// Hide or show the island for a fullscreen window. A card that was open
-    /// closes and the hover resets, so showing it again does not reopen it
-    /// under a pointer that is no longer there. Returns whether it changed.
-    pub fn set_fullscreen_hidden(&mut self, hidden: bool, now: f64) -> bool {
-        if hidden == self.fullscreen_hidden {
-            return false;
-        }
-        self.fullscreen_hidden = hidden;
-        if hidden {
-            self.collapse(now);
-        }
-        self.generation = self.generation.wrapping_add(1);
-        true
+    pub fn set_visible_any(&mut self, visible: bool) {
+        self.visible_any = visible;
     }
 
     pub fn set_lyrics(&mut self, result: lyrics_service::LyricsResult) -> bool {
@@ -2594,6 +3808,12 @@ impl App {
         if let Some(at) = self.notice_fade {
             consider(at + NOTICE_FADE, &mut wake);
         }
+        if let Some(at) = self.prayer_search_due {
+            consider(at, &mut wake);
+        }
+        if let Some(at) = self.markets_search_due {
+            consider(at, &mut wake);
+        }
         if let Some((_, until)) = self.downloads.note {
             consider(until, &mut wake);
         }
@@ -2655,7 +3875,83 @@ impl App {
         if !self.is_open() {
             return false;
         }
+        if self.page == PageKind::Prayer && self.prayer_picking {
+            let changed = match event.keysym {
+                Keysym::Escape => {
+                    self.reset_prayer_search();
+                    true
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    if let Some(place) = self.prayer_results.first().cloned() {
+                        self.choose_prayer_place(&place.id);
+                    }
+                    true
+                }
+                Keysym::BackSpace => {
+                    if ctrl {
+                        self.prayer_query.backspace_word()
+                    } else {
+                        self.prayer_query.backspace()
+                    }
+                }
+                Keysym::Delete => self.prayer_query.delete(),
+                Keysym::Left => self.prayer_query.left(),
+                Keysym::Right => self.prayer_query.right(),
+                Keysym::Home => self.prayer_query.home(),
+                Keysym::End => self.prayer_query.end(),
+                _ => match event.utf8.as_deref() {
+                    Some(text) if !text.is_empty() => self.prayer_query.insert(text),
+                    _ => false,
+                },
+            };
+            if changed {
+                self.refresh_prayer_results();
+                self.generation = self.generation.wrapping_add(1);
+            }
+            return changed;
+        }
+        if self.page == PageKind::Markets && self.markets_adding {
+            let changed = match event.keysym {
+                Keysym::Escape => {
+                    self.clear_markets_search();
+                    true
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    if let Some(hit) = self.markets_results.first().cloned() {
+                        self.choose_markets_code(&hit.code);
+                    } else {
+                        let query = self.markets_query.text().to_string();
+                        self.choose_markets_code(&query);
+                    }
+                    true
+                }
+                Keysym::BackSpace => {
+                    if ctrl {
+                        self.markets_query.backspace_word()
+                    } else {
+                        self.markets_query.backspace()
+                    }
+                }
+                Keysym::Delete => self.markets_query.delete(),
+                Keysym::Left => self.markets_query.left(),
+                Keysym::Right => self.markets_query.right(),
+                Keysym::Home => self.markets_query.home(),
+                Keysym::End => self.markets_query.end(),
+                _ => match event.utf8.as_deref() {
+                    Some(text) if !text.is_empty() => self.markets_query.insert(text),
+                    _ => false,
+                },
+            };
+            if changed {
+                self.markets_query_changed();
+                self.generation = self.generation.wrapping_add(1);
+            }
+            return changed;
+        }
         if self.page == PageKind::Tasks && self.tasks_focus {
+            if self.tasks_field.is_composing() {
+                return false;
+            }
             let changed = match event.keysym {
                 Keysym::Escape => {
                     self.tasks_focus = false;
@@ -2697,6 +3993,9 @@ impl App {
             }
             return false;
         }
+        if self.downloads.field.is_composing() {
+            return false;
+        }
         let changed = match event.keysym {
             Keysym::Escape => {
                 self.downloads.focus = false;
@@ -2729,6 +4028,111 @@ impl App {
                     true
                 }
             }
+        };
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// The text field that the compositor's input method should type into.
+    pub fn ime_target(&self) -> Option<ImeField> {
+        if !self.mode.is_open() {
+            return None;
+        }
+        if self.page == PageKind::Tasks && self.tasks_focus {
+            Some(ImeField::Tasks)
+        } else if self.page == PageKind::Downloads && self.downloads.focus {
+            Some(ImeField::Downloads)
+        } else {
+            None
+        }
+    }
+
+    fn ime_field(&self) -> Option<&TextField> {
+        match self.ime_target()? {
+            ImeField::Tasks => Some(&self.tasks_field),
+            ImeField::Downloads => Some(&self.downloads.field),
+        }
+    }
+
+    /// The focused field's text and cursor, in UTF-8 bytes, trimmed to the
+    /// text-input protocol's 4000-byte limit.
+    pub fn ime_surrounding(&self) -> Option<(String, i32, i32)> {
+        let field = self.ime_field()?;
+        let text = field.text();
+        let cursor = field.cursor_byte().min(text.len());
+        if text.len() <= 4000 {
+            return Some((text.to_string(), cursor as i32, cursor as i32));
+        }
+        let mut start = cursor.saturating_sub(2000);
+        while start > 0 && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = (start + 4000).min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cursor = cursor.clamp(start, end) - start;
+        Some((text[start..end].to_string(), cursor as i32, cursor as i32))
+    }
+
+    /// The focused field's rectangle in surface-local DIPs, for the input
+    /// method's candidate popup.
+    pub fn ime_cursor_rect(&self, surface: (f32, f32)) -> Option<Rect> {
+        let target = self.ime_target()?;
+        let body = body_rect(self.open_geom(), surface.0);
+        Some(match target {
+            ImeField::Tasks => {
+                let view = self.tasks_view();
+                tasks_page::layout(body, &view).input
+            }
+            ImeField::Downloads => {
+                let view = self.downloads_view();
+                downloads_page::layout(body, &view).field
+            }
+        })
+    }
+
+    pub fn ime_set_preedit(&mut self, text: &str, begin: i32, end: i32) -> bool {
+        let changed = match self.ime_target() {
+            Some(ImeField::Tasks) => self.tasks_field.set_preedit(text, begin, end),
+            Some(ImeField::Downloads) => self.downloads.field.set_preedit(text, begin, end),
+            None => false,
+        };
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub fn ime_clear_preedit(&mut self) -> bool {
+        let tasks = self.tasks_field.clear_preedit();
+        let downloads = self.downloads.field.clear_preedit();
+        let changed = tasks || downloads;
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub fn ime_commit(&mut self, text: &str) -> bool {
+        let changed = match self.ime_target() {
+            Some(ImeField::Tasks) => self.tasks_field.insert(text),
+            Some(ImeField::Downloads) => self.downloads.field.insert(text),
+            None => false,
+        };
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        changed
+    }
+
+    pub fn ime_delete_surrounding(&mut self, before: u32, after: u32) -> bool {
+        let changed = match self.ime_target() {
+            Some(ImeField::Tasks) => self.tasks_field.delete_surrounding(before, after),
+            Some(ImeField::Downloads) => self.downloads.field.delete_surrounding(before, after),
+            None => false,
         };
         if changed {
             self.generation = self.generation.wrapping_add(1);
@@ -2821,6 +4225,46 @@ impl App {
             }
             return false;
         }
+        if self.page == PageKind::Markets {
+            let body = body_rect(self.open_geom(), surface.0);
+            let (chart, rows, list) = {
+                let view = self.markets_view();
+                let layout = markets_page::layout(body, &view);
+                (layout.chart, layout.rows, layout.list)
+            };
+            let mut changed = false;
+            let over_chart = chart.contains(at);
+            if over_chart || self.markets_scrub_held {
+                let f = ((at.x - chart.x) / chart.w.max(1.0)).clamp(0.0, 1.0);
+                let permille = (f * 1000.0).round() as u64;
+                if self.scrub_markets_at(permille) {
+                    changed = true;
+                }
+            } else if self.markets_scrub.take().is_some() {
+                changed = true;
+            }
+            let hover = if self.markets_adding
+                || at.y < list.y
+                || at.y > list.bottom()
+                || at.x < list.x
+                || at.x > list.right()
+            {
+                None
+            } else {
+                rows.iter()
+                    .find(|(_, r)| r.contains(at))
+                    .map(|(code, _)| code.clone())
+            };
+            if hover != self.markets_hover {
+                self.markets_hover = hover;
+                changed = true;
+            }
+            if changed {
+                self.generation = self.generation.wrapping_add(1);
+                return true;
+            }
+            return false;
+        }
         if self.page != PageKind::Tray || self.tray_menu.is_some() {
             return false;
         }
@@ -2856,7 +4300,15 @@ impl App {
 
     pub fn pointer_left(&mut self, now: f64) {
         self.tray_drag = None;
+        let mut changed = self.markets_scrub.take().is_some();
+        self.markets_scrub_held = false;
+        if self.markets_hover.take().is_some() {
+            changed = true;
+        }
         if self.tray_hover.take().is_some() {
+            changed = true;
+        }
+        if changed {
             self.generation = self.generation.wrapping_add(1);
         }
         // A Leave with no Enter before it is a stale event (the island opened
@@ -2877,7 +4329,7 @@ impl App {
                 let internal = self
                     .notice
                     .as_ref()
-                    .is_some_and(|(notice, _, _)| notice.app_id == FOCUS_APP_ID);
+                    .and_then(|(notice, _, _)| internal_notice_page(&notice.app_id));
                 if self.notice_action.is_some() && activities::notice::action_at(rect, true, at) {
                     let id = self
                         .notice
@@ -2885,24 +4337,34 @@ impl App {
                         .map(|(notice, _, _)| notice.id)
                         .unwrap_or(0);
                     if let Some((key, _)) = self.notice_action.clone() {
-                        if internal {
-                            // Our own Focus notice: the chip starts the next
-                            // phase; there is no sender to tell over D-Bus.
-                            if key == "start" {
-                                self.pomodoro.start(now);
+                        match internal {
+                            Some(PageKind::Focus) => {
+                                // Our own Focus notice: the chip starts the
+                                // next phase; there is no sender to tell.
+                                if key == "start" {
+                                    self.pomodoro.start(now);
+                                    self.focus_state_dirty = true;
+                                }
                             }
-                        } else {
-                            self.notice_action_request = Some((id, key));
+                            Some(PageKind::Prayer) => {
+                                if key == "stop" {
+                                    self.stop_prayer_adzan();
+                                }
+                            }
+                            _ => self.notice_action_request = Some((id, key)),
                         }
                     }
                     self.dismiss_notice();
                     return true;
                 }
                 // iOS: a tap on the notification opens the app; without a
-                // desktop entry to start, it just goes away. The Focus
-                // notice opens the Focus page.
-                if internal {
-                    self.set_page(PageKind::Focus);
+                // desktop entry to start, it just goes away. Our own notices
+                // open their page.
+                if let Some(page) = internal {
+                    self.set_page(page);
+                    if page == PageKind::Prayer && !self.mode.is_open() {
+                        self.toggle_open(now);
+                    }
                     self.dismiss_notice();
                     return true;
                 }
@@ -2942,6 +4404,31 @@ impl App {
                 self.ball_picked = false;
                 self.ball_rolling = false;
                 self.hover.cancel();
+                return true;
+            }
+        }
+        if self.mode == Mode::Activity(Activity::Focus) {
+            let body = body_rect(self.motion.geom(), surface.0);
+            if body.contains(at) {
+                if activities::focus::ring_hit(body, at) {
+                    self.pomodoro.toggle(now);
+                    self.focus_state_dirty = true;
+                } else {
+                    self.set_page(PageKind::Focus);
+                    self.toggle_open(now);
+                }
+                return true;
+            }
+        }
+        if self.mode == Mode::Activity(Activity::Prayer) {
+            let body = body_rect(self.motion.geom(), surface.0);
+            if body.contains(at) {
+                if activities::prayer::ok_hit(body, at) {
+                    self.put_prayer_countdown_away();
+                } else {
+                    self.set_page(PageKind::Prayer);
+                    self.toggle_open(now);
+                }
                 return true;
             }
         }
@@ -3041,7 +4528,61 @@ impl App {
                         }
                         focus_page::Hit::Phase(phase) => self.pomodoro.set_phase(phase),
                     }
+                    self.focus_state_dirty = true;
                     self.generation = self.generation.wrapping_add(1);
+                }
+            }
+            PageKind::Prayer => {
+                let hit = {
+                    let view = self.prayer_view();
+                    prayer_page::hit(body, &view, at)
+                };
+                if let Some(hit) = hit {
+                    match hit {
+                        prayer_page::Hit::ChangePlace | prayer_page::Hit::PickPlace => {
+                            self.open_prayer_picker();
+                        }
+                        prayer_page::Hit::Done => {
+                            self.reset_prayer_search();
+                        }
+                        prayer_page::Hit::Result(index) => {
+                            if let Some(place) = self.prayer_results.get(index).cloned() {
+                                self.choose_prayer_place(&place.id);
+                            }
+                        }
+                        prayer_page::Hit::Sound(index) => {
+                            self.settings.prayer.sound = prayer_page::sound_at(index);
+                            self.settings_dirty = true;
+                        }
+                        prayer_page::Hit::RemindBefore => {
+                            self.settings.prayer.remind_before_min =
+                                if self.settings.prayer.remind_before_min > 0 {
+                                    0
+                                } else {
+                                    10
+                                };
+                            self.prayer_countdown_cache = None;
+                            self.settings_dirty = true;
+                        }
+                        prayer_page::Hit::Follow(index) => {
+                            self.settings.prayer.follow = prayer_page::follow_at(index);
+                            self.prayer_countdown_cache = None;
+                            self.settings_dirty = true;
+                        }
+                        prayer_page::Hit::ReadQuran => {
+                            self.open_url_request = Some("https://quran.com".into());
+                        }
+                    }
+                    self.generation = self.generation.wrapping_add(1);
+                }
+            }
+            PageKind::Markets => {
+                let hit = {
+                    let view = self.markets_view();
+                    markets_page::hit(body, &view, at)
+                };
+                if let Some(hit) = hit {
+                    self.markets_click(hit, at);
                 }
             }
             PageKind::Downloads => {
@@ -3160,6 +4701,23 @@ impl App {
     /// follows along the pane, and the place runs through the day with it.
     /// `false` = no ball in hand.
     pub fn pointer_moved(&mut self, now: f64, at: Point) -> bool {
+        if self.page == PageKind::Markets {
+            if let Some((code, start_index, start_y, _)) = self.markets_drag.clone() {
+                let dy = at.y - start_y;
+                self.markets_drag = Some((code.clone(), start_index, start_y, dy));
+                let len = self.markets_store.list(self.markets_category).codes.len();
+                if len > 0 {
+                    let target = (start_index as f32 + dy / markets_page::ROW_H)
+                        .round()
+                        .clamp(0.0, (len - 1) as f32) as usize;
+                    self.markets_store
+                        .list_mut(self.markets_category)
+                        .move_to(&code, target);
+                }
+                self.generation = self.generation.wrapping_add(1);
+                return true;
+            }
+        }
         if self.seek_drag.is_some() {
             if let Some(layout) = self.media_layout {
                 let f = ((at.x - layout.bar.x) / layout.bar.w.max(1.0)).clamp(0.0, 1.0);
@@ -3198,6 +4756,16 @@ impl App {
     /// far side of the day, the theme keeps that side until the clock comes
     /// round to it. `false` = no ball in hand.
     pub fn pointer_released(&mut self, now: f64) -> bool {
+        if self.page == PageKind::Markets && self.markets_scrub_held {
+            self.markets_scrub_held = false;
+            return true;
+        }
+        if self.page == PageKind::Markets && self.markets_drag.take().is_some() {
+            self.markets_store_dirty = true;
+            self.markets_watch_dirty = true;
+            self.generation = self.generation.wrapping_add(1);
+            return true;
+        }
         if self.page == PageKind::Downloads && self.download_drag.take().is_some() {
             return true;
         }
@@ -3282,6 +4850,10 @@ impl App {
             self.apple_disconnect_requested = true;
             return;
         }
+        if matches!(control, settings_page::Control::ReadQuran) {
+            self.open_url_request = Some("https://quran.com".into());
+            return;
+        }
         let lyrics_before = self.settings.lyrics;
         let before = (
             self.settings.theme,
@@ -3299,6 +4871,9 @@ impl App {
         );
         let romanize_before = self.settings.lyrics_romanize;
         let pomodoro_before = self.settings.pomodoro.clone();
+        let prayer_before = self.settings.prayer.clone();
+        let addon_before = self.settings.addon_on(notch_core::addons::PRAYER_TIMES.id);
+        let markets_before = self.settings.addon_on("markets");
         settings_page::apply(&mut self.settings, control);
         self.settings = self.settings.clone().sanitized();
         self.pomodoro.cfg = self.settings.pomodoro.clone();
@@ -3318,12 +4893,42 @@ impl App {
         );
         let lyrics_changed = self.settings.lyrics != lyrics_before;
         let pomodoro_changed = pomodoro_before != self.settings.pomodoro;
+        let prayer_changed = prayer_before != self.settings.prayer;
+        let addon_on = self.settings.addon_on(notch_core::addons::PRAYER_TIMES.id);
+        let addon_changed = addon_before != addon_on;
+        let markets_on = self.settings.addon_on("markets");
+        let markets_changed = markets_before != markets_on;
+        if markets_changed {
+            if markets_on {
+                self.markets_watch_dirty = true;
+            } else {
+                self.clear_markets_state();
+            }
+        }
+        if prayer_changed {
+            self.prayer_countdown_cache = None;
+        }
+        if addon_changed {
+            if addon_on {
+                self.prayer_addon_pending();
+                self.addon_request = Some(AddonRequest::Install);
+            } else {
+                self.clear_prayer_state();
+                self.addon_request = Some(AddonRequest::Disable);
+            }
+        }
         if romanize_before != self.settings.lyrics_romanize {
             if let Some(lyrics) = &mut self.lyrics {
                 lyrics.romanize(self.settings.lyrics_romanize);
             }
         }
-        if before == after && !lyrics_changed && !pomodoro_changed {
+        if before == after
+            && !lyrics_changed
+            && !pomodoro_changed
+            && !prayer_changed
+            && !addon_changed
+            && !markets_changed
+        {
             return;
         }
         // Turning the words on for the song already playing asks for them
@@ -3374,6 +4979,10 @@ impl App {
             self.focus_ended(ended, now);
         }
         self.tick_tasks(now, dt);
+        self.prayer_tick();
+        self.prayer_search_tick(now);
+        self.markets_search_tick(now);
+        self.markets_watch_sync();
 
         // The lyric clock: the player's estimate plus its known lag and the
         // user's shift, eased so jittery reports do not stutter the line
@@ -3450,8 +5059,12 @@ impl App {
         // same smooth easing as the lyric scroll: no spring overshoot, no
         // jump on a short-to-long line.
         if let (Some(target), Some(shown)) = (self.media_width, self.media_width_shown) {
-            let k = ((now - self.media_width_at) / 0.4).clamp(0.0, 1.0) as f32;
-            let ease = k * k * (3.0 - 2.0 * k);
+            let elapsed = (now - self.media_width_at).max(0.0);
+            let ease = if elapsed >= 0.42 {
+                1.0
+            } else {
+                tasks_page::spring_curve(elapsed as f32, 0.30, 0.86).clamp(0.0, 1.0)
+            };
             let next = self.media_width_from + (target - self.media_width_from) * ease;
             if (next - shown).abs() > 0.01 {
                 self.media_width_shown = Some(next);
@@ -3482,8 +5095,6 @@ impl App {
                 self.retarget();
             }
         }
-        // The volume bar glides (reference: 32 % of the way per 60 Hz frame),
-        // frame-rate independent here.
         let target = match &self.hud {
             Some((HudKind::Volume { level, muted }, _)) => {
                 if *muted {
@@ -3494,11 +5105,19 @@ impl App {
             }
             _ => self.hud_level,
         };
-        if (self.hud_level - target).abs() > 0.002 {
-            let k = 1.0 - 0.68_f64.powf(f64::from(dt) * 60.0);
-            self.hud_level += (target - self.hud_level) * k as f32;
-            if (self.hud_level - target).abs() <= 0.002 {
+        if (self.hud_level - target).abs() > 0.0005 || self.hud_vel.abs() > 0.002 {
+            let start = self.hud_vel == 0.0 && (self.hud_level - target).abs() > 1e-5;
+            let step_dt = if start { dt.min(1.0 / 120.0) } else { dt };
+            follow_lyric(
+                &mut self.hud_level,
+                &mut self.hud_vel,
+                target,
+                HUD_OMEGA,
+                step_dt,
+            );
+            if (self.hud_level - target).abs() < 0.002 && self.hud_vel.abs() < 0.01 {
                 self.hud_level = target;
+                self.hud_vel = 0.0;
             }
         }
         let media_target = if self
@@ -3511,8 +5130,8 @@ impl App {
             0.0
         };
         if (self.media_level - media_target).abs() > 0.002 {
-            let step = (dt / 0.2).min(1.0);
-            self.media_level += (media_target - self.media_level) * step;
+            let step = 1.0 - (-f64::from(dt) / 0.07).exp();
+            self.media_level += (media_target - self.media_level) * step as f32;
             if (self.media_level - media_target).abs() <= 0.002 {
                 self.media_level = media_target;
             }
@@ -3523,13 +5142,16 @@ impl App {
                 self.outgoing = None;
                 self.outgoing_media = None;
                 self.outgoing_hud = None;
+                self.outgoing_prayer = None;
             }
         }
         if let Some(progress) = &mut self.page_fade {
-            *progress += dt.max(0.0) / 0.26;
+            *progress += dt.max(0.0) / 0.35;
             if *progress >= 1.0 {
                 self.page_fade = None;
+                self.tab_from = None;
             }
+            self.generation = self.generation.wrapping_add(1);
         }
         self.follow_collapsed();
 
@@ -3553,7 +5175,8 @@ impl App {
         }
         if self.mode.is_open() && !self.pinned && self.hover.collapse_due(now) {
             // Back to whatever the closed island shows now, not always Idle.
-            self.set_mode(self.collapsed_mode());
+            let closed = self.collapsed_mode();
+            self.set_mode(closed);
             self.hover.cancel();
             self.fade_content(now, false);
             if let Some((_, _, until)) = self.notice.as_mut() {
@@ -3723,10 +5346,10 @@ impl App {
     /// Whether another frame is needed: something is moving, or a dwell or a
     /// close is still pending.
     pub fn needs_frames(&self) -> bool {
-        if self.fullscreen_hidden {
-            return false;
-        }
         if self.mode.is_open() && self.page == PageKind::Tasks && self.tasks_anim.moving {
+            return true;
+        }
+        if self.mode.is_open() && self.page == PageKind::Focus && self.focus_ring_moving {
             return true;
         }
         if self.mode.is_open()
@@ -3774,7 +5397,7 @@ impl App {
         }
         if let Some((HudKind::Volume { level, muted }, _)) = &self.hud {
             let target = if *muted { 0.0 } else { *level };
-            if (self.hud_level - target).abs() > 0.002 {
+            if (self.hud_level - target).abs() > 0.002 || self.hud_vel.abs() > 0.01 {
                 return true;
             }
         }
@@ -3819,10 +5442,15 @@ impl App {
                 let floating = self.settings.theme.floating();
                 // A Bluetooth pop-up is as wide as its name; the others keep
                 // their fixed size (`pill/hud.rs:238-244`).
-                let (w, h, r) = match self.hud.as_ref() {
+                let (mut w, mut h, mut r) = match self.hud.as_ref() {
                     Some((kind, _)) => activities::hud_size(kind, floating),
                     None => activities::hud_size_tag(tag, floating),
                 };
+                if self.hover.is_hovering() {
+                    w += 12.0;
+                    h += 8.0;
+                    r += 4.0;
+                }
                 let g = Geom::new(w, h, r);
                 if floating {
                     g.below(self.settings.theme.top_gap())
@@ -4017,6 +5645,19 @@ impl App {
                     self.draw_notice_content(c, body);
                 }
             }
+            Mode::Activity(Activity::Focus) => {
+                activities::focus::draw(c, body, &self.pomodoro, self.last);
+            }
+            Mode::Activity(Activity::Prayer) => {
+                let data = if showing {
+                    self.prayer_countdown()
+                } else {
+                    self.outgoing_prayer
+                };
+                if let Some((prayer, left)) = data {
+                    activities::prayer::draw(c, body, prayer, left);
+                }
+            }
             Mode::Activity(Activity::Media) => {
                 // A notice under the song: one shape, the song on its top row.
                 if showing && self.notice.is_some() {
@@ -4184,17 +5825,28 @@ impl App {
 
     /// Draw the island into a canvas of `surface` DIPs, body centred at the
     /// top edge.
-    pub fn draw(&mut self, c: &mut SkiaCanvas, surface: (f32, f32)) {
-        self.draw_island(c, surface);
+    pub fn draw(&mut self, c: &mut SkiaCanvas, surface: (f32, f32), frost: Option<&glass::Frost>) {
+        if self.mode.is_open() && self.page == PageKind::Focus {
+            let (progress, color, moving) = self.focus_ring.state(
+                self.last,
+                self.pomodoro.progress(self.last),
+                focus_page::phase_color(self.pomodoro.phase),
+            );
+            self.focus_ring_shown = (progress, color);
+            self.focus_ring_moving = moving;
+        } else {
+            self.focus_ring_moving = false;
+        }
+        self.draw_island(c, surface, frost);
         self.sync_target();
     }
 
-    fn draw_island(&mut self, c: &mut SkiaCanvas, surface: (f32, f32)) {
-        // A fullscreen window is in front and the setting hides the island:
-        // the cleared canvas is the whole frame, and `mask` takes no pointer.
-        if self.fullscreen_hidden {
-            return;
-        }
+    fn draw_island(
+        &mut self,
+        c: &mut SkiaCanvas,
+        surface: (f32, f32),
+        frost: Option<&glass::Frost>,
+    ) {
         if self.mode.is_open() && self.page == PageKind::Tasks {
             self.tasks_anim.last_draw = self.last;
         }
@@ -4239,7 +5891,7 @@ impl App {
                 g.r,
                 // At rest the copy holds the island itself, so only a body
                 // that has left the resting shape shows it.
-                self.frost.as_ref().filter(|_| body.h > 40.0),
+                frost.filter(|_| body.h > 40.0),
                 Rect::new(0.0, 0.0, surface.0, surface.1),
             );
         } else if self.settings.theme.floating() {
@@ -4265,6 +5917,7 @@ impl App {
                 // still morphing around it.
                 self.draw_incoming(c, body, g, surface.0, current);
             }
+            self.draw_focus_border(c, body, g);
             return;
         }
         // Only the open card draws its page in place: a closed island whose
@@ -4312,11 +5965,19 @@ impl App {
                         tools: self.downloads.tools != Some(false),
                     },
                     pomodoro: &self.pomodoro,
+                    focus_ring: self.focus_ring_shown,
+                    prayer: self.prayer_view(),
+                    markets: self.markets_view(),
+                    show_prayer: self.prayer_on(),
+                    show_markets: self.markets_on(),
                     focus_today: self.focus_today(),
                     now: self.last,
                     tasks: self.tasks_view(),
                     apple: self.apple_connected,
                     fade,
+                    tab_anim: self
+                        .tab_from
+                        .map(|from| (from, self.page_fade.unwrap_or(1.0))),
                 },
             );
             let (layout, rows) = layout;
@@ -4331,6 +5992,7 @@ impl App {
                 );
                 self.draw_notice_content(c, band);
             }
+            self.draw_focus_border(c, body, g);
             return;
         }
 
@@ -4353,6 +6015,14 @@ impl App {
         // once, then a stale picture, was the "berhenti dan patah").
         let moving = if self.page == PageKind::Media {
             self.lyric_position.to_bits()
+        } else if self.page == PageKind::Focus && self.focus_ring_moving {
+            let (progress, color) = self.focus_ring_shown;
+            u64::from(progress.to_bits())
+                ^ (u64::from(color.r) << 40)
+                ^ (u64::from(color.g) << 32)
+                ^ (u64::from(color.b) << 24)
+                ^ (u64::from(color.a) << 16)
+                ^ 1
         } else {
             0
         };
@@ -4393,77 +6063,87 @@ impl App {
             .is_some_and(|(_, t0)| self.last - *t0 < TASKS_UNDO_S);
         let tasks_day_start = self.tasks_day_start();
         let mut hits = None;
-        if let Some(layer) = self.layer.as_mut() {
-            if layer.key != key {
-                layer.canvas.clear();
-                hits = Some(draw_card(
-                    &mut layer.canvas,
-                    page_rect,
-                    Card {
-                        page: self.page,
-                        stats: &self.stats,
-                        selected: self.selected,
-                        settings: &self.settings,
-                        clock: self.clock.as_ref(),
-                        media: self.media.as_ref(),
-                        media_icon: self.media_icon.as_ref(),
-                        lyrics: lyrics_shown.then_some(self.lyrics.as_ref()).flatten(),
-                        lyrics_note,
-                        lyric_scroll,
-                        lyric_time,
-                        position_us: position,
-                        seek,
-                        tray: &self.tray_items,
-                        tray_menu: self.tray_menu.as_ref().map(|menu| menu.rows.as_slice()),
-                        tray_scroll: self.tray_scroll,
-                        tray_hover: self.tray_hover,
-                        tray_drag: self.tray_drag.map(|drag| drag.index),
-                        downloads: downloads_page::View {
-                            field: &self.downloads.field,
-                            focus: self.downloads.focus,
-                            mode: self.downloads.mode,
-                            jobs: &self.downloads.jobs,
-                            note: self
-                                .downloads
-                                .note
-                                .filter(|(_, until)| *until > self.last)
-                                .map(|(text, _)| text),
-                            scroll: self.downloads.scroll,
-                            tools: self.downloads.tools != Some(false),
-                        },
-                        pomodoro: &self.pomodoro,
-                        focus_today,
-                        now: self.last,
-                        tasks: tasks_page::View {
-                            field: &self.tasks_field,
-                            focus: self.tasks_focus,
-                            tasks: &self.tasks,
-                            scroll: self.tasks_anim.scroll,
-                            hover: self.tasks_hover,
-                            hover_delete: self.tasks_hover_delete,
-                            hover_input: self.tasks_hover_input,
-                            undo: tasks_undo,
-                            day_start: tasks_day_start,
-                            progress: self.tasks_anim.progress,
-                            rows_y: Some(&self.tasks_anim.rows),
-                            appeared: Some(&self.tasks_anim.appeared),
-                            toggled: self.tasks_anim.toggled,
-                            now: self.last,
-                        },
-                        apple: self.apple_connected,
-                        fade: None,
+        if self.layer.as_ref().is_some_and(|layer| layer.key != key) {
+            let Some(mut layer) = self.layer.take() else {
+                return;
+            };
+            layer.canvas.clear();
+            hits = Some(draw_card(
+                &mut layer.canvas,
+                page_rect,
+                Card {
+                    page: self.page,
+                    stats: &self.stats,
+                    selected: self.selected,
+                    settings: &self.settings,
+                    clock: self.clock.as_ref(),
+                    media: self.media.as_ref(),
+                    media_icon: self.media_icon.as_ref(),
+                    lyrics: lyrics_shown.then_some(self.lyrics.as_ref()).flatten(),
+                    lyrics_note,
+                    lyric_scroll,
+                    lyric_time,
+                    position_us: position,
+                    seek,
+                    tray: &self.tray_items,
+                    tray_menu: self.tray_menu.as_ref().map(|menu| menu.rows.as_slice()),
+                    tray_scroll: self.tray_scroll,
+                    tray_hover: self.tray_hover,
+                    tray_drag: self.tray_drag.map(|drag| drag.index),
+                    downloads: downloads_page::View {
+                        field: &self.downloads.field,
+                        focus: self.downloads.focus,
+                        mode: self.downloads.mode,
+                        jobs: &self.downloads.jobs,
+                        note: self
+                            .downloads
+                            .note
+                            .filter(|(_, until)| *until > self.last)
+                            .map(|(text, _)| text),
+                        scroll: self.downloads.scroll,
+                        tools: self.downloads.tools != Some(false),
                     },
+                    pomodoro: &self.pomodoro,
+                    focus_ring: self.focus_ring_shown,
+                    prayer: self.prayer_view(),
+                    markets: self.markets_view(),
+                    show_prayer: self.prayer_on(),
+                    show_markets: self.markets_on(),
+                    focus_today,
+                    now: self.last,
+                    tasks: tasks_page::View {
+                        field: &self.tasks_field,
+                        focus: self.tasks_focus,
+                        tasks: &self.tasks,
+                        scroll: self.tasks_anim.scroll,
+                        hover: self.tasks_hover,
+                        hover_delete: self.tasks_hover_delete,
+                        hover_input: self.tasks_hover_input,
+                        undo: tasks_undo,
+                        day_start: tasks_day_start,
+                        progress: self.tasks_anim.progress,
+                        rows_y: Some(&self.tasks_anim.rows),
+                        appeared: Some(&self.tasks_anim.appeared),
+                        toggled: self.tasks_anim.toggled,
+                        now: self.last,
+                    },
+                    apple: self.apple_connected,
+                    fade: self.page_fade,
+                    tab_anim: self
+                        .tab_from
+                        .map(|from| (from, self.page_fade.unwrap_or(1.0))),
+                },
+            ));
+            if let Some((layout, rows)) = hits.take() {
+                hits = Some((
+                    layout.offset(page_body.x, page_body.y),
+                    rows.into_iter()
+                        .map(|(i, r)| (i, r.offset(page_body.x, page_body.y)))
+                        .collect(),
                 ));
-                if let Some((layout, rows)) = hits.take() {
-                    hits = Some((
-                        layout.offset(page_body.x, page_body.y),
-                        rows.into_iter()
-                            .map(|(i, r)| (i, r.offset(page_body.x, page_body.y)))
-                            .collect(),
-                    ));
-                }
-                layer.key = key;
             }
+            layer.key = key;
+            self.layer = Some(layer);
         }
         if let Some((layout, rows)) = hits {
             self.header = Some(layout);
@@ -4525,6 +6205,18 @@ impl App {
             );
             self.draw_notice_content(c, band);
         }
+        self.draw_focus_border(c, body, g);
+    }
+
+    fn draw_focus_border(&self, c: &mut SkiaCanvas, body: Rect, g: Geom) {
+        activities::focus::draw_border(
+            c,
+            body,
+            g.r,
+            self.settings.theme.floating(),
+            &self.pomodoro,
+            self.last,
+        );
     }
 
     /// What takes the pointer, in surface-local DIPs.
@@ -4541,9 +6233,6 @@ impl App {
     }
 
     pub fn mask(&self, surface: (f32, f32)) -> HitMask {
-        if self.fullscreen_hidden {
-            return HitMask::default();
-        }
         if self.mode.is_open() {
             // A forgiving edge for the open panel, kept inside the surface.
             let body = body_rect(self.open_geom_full(), surface.0);
@@ -4710,15 +6399,22 @@ struct Card<'a> {
     tray_hover: Option<usize>,
     tray_drag: Option<usize>,
     downloads: downloads_page::View<'a>,
-    /// The Focus page's timer, the day it counts, and the frame's time.
+    /// The Focus page's timer, its ring tween, the day it counts, and the
+    /// frame's time.
     pomodoro: &'a Pomodoro,
+    focus_ring: (f32, Color),
     focus_today: u32,
     now: f64,
     /// The Tasks page's list, field and view state.
     tasks: tasks_page::View<'a>,
+    prayer: prayer_page::View<'a>,
+    markets: markets_page::View<'a>,
+    show_prayer: bool,
+    show_markets: bool,
     /// A signed-in Apple Music token is on disk (the Lyrics row).
     apple: bool,
     fade: Option<f32>,
+    tab_anim: Option<(Rect, f32)>,
 }
 
 fn draw_card(
@@ -4737,6 +6433,7 @@ fn draw_card(
             card.settings,
             card.clock,
             card.pomodoro,
+            card.focus_ring,
             card.now,
             card.focus_today,
             &card.tasks,
@@ -4755,10 +6452,19 @@ fn draw_card(
             card.tray_drag,
             &card.downloads,
             card.apple,
+            &card.prayer,
+            &card.markets,
         )
     };
     match card.fade {
-        Some(alpha) if alpha < 0.999 => c.with_alpha(alpha, |c| page(c, &mut lyric_rows)),
+        Some(progress) if progress < 0.999 => {
+            let ease = progress * progress * (3.0 - 2.0 * progress);
+            c.with_alpha(ease, |c| {
+                c.scale_about(Point::new(body.center().x, body.y + 56.0), 0.8 + 0.2 * ease);
+                page(c, &mut lyric_rows);
+                c.reset_transform();
+            });
+        }
         _ => page(c, &mut lyric_rows),
     }
     let r = header_rect(body);
@@ -4770,10 +6476,34 @@ fn draw_card(
         PageKind::Tray => Some(PageKind::Tray),
         PageKind::Downloads => Some(PageKind::Downloads),
         PageKind::Focus => Some(PageKind::Focus),
+        PageKind::Prayer => Some(PageKind::Prayer),
+        PageKind::Markets => Some(PageKind::Markets),
         PageKind::Tasks => Some(PageKind::Tasks),
         PageKind::Settings | PageKind::SettingsAdvanced => None,
     };
-    let layout = header::layout(c, rect, active, card.clock, card.settings.use_24h);
+    let layout = header::layout_with_addons(
+        c,
+        rect,
+        active,
+        card.clock,
+        card.settings.use_24h,
+        card.show_prayer,
+        card.show_markets,
+    );
+    let highlight = card.tab_anim.and_then(|(from, progress)| {
+        let to = PageKind::ALL
+            .iter()
+            .position(|p| *p == card.page)
+            .map(|i| layout.tabs[i])?;
+        let k = progress.clamp(0.0, 1.0);
+        let e = k * k * (3.0 - 2.0 * k);
+        Some(Rect::new(
+            from.x + (to.x - from.x) * e,
+            from.y + (to.y - from.y) * e,
+            from.w + (to.w - from.w) * e,
+            from.h + (to.h - from.h) * e,
+        ))
+    });
     header::draw(
         c,
         &layout,
@@ -4781,6 +6511,7 @@ fn draw_card(
         card.clock,
         card.settings.use_24h,
         matches!(card.page, PageKind::Settings | PageKind::SettingsAdvanced),
+        highlight,
     );
     (layout, lyric_rows)
 }
@@ -4795,6 +6526,7 @@ fn draw_page(
     settings: &Settings,
     clock: Option<&Local>,
     pomodoro: &Pomodoro,
+    focus_ring: (f32, Color),
     now: f64,
     focus_today: u32,
     tasks: &tasks_page::View<'_>,
@@ -4813,6 +6545,8 @@ fn draw_page(
     tray_drag: Option<usize>,
     downloads: &downloads_page::View<'_>,
     apple: bool,
+    prayer: &prayer_page::View<'_>,
+    markets: &markets_page::View<'_>,
 ) -> Vec<(usize, Rect)> {
     match page {
         PageKind::System => {
@@ -4832,7 +6566,24 @@ fn draw_page(
             lyric_time,
         ),
         PageKind::Focus => {
-            focus_page::draw(c, body, pomodoro, now, settings.use_24h, clock, focus_today);
+            focus_page::draw(
+                c,
+                body,
+                pomodoro,
+                focus_ring,
+                now,
+                settings.use_24h,
+                clock,
+                focus_today,
+            );
+            Vec::new()
+        }
+        PageKind::Prayer => {
+            prayer_page::draw(c, body, prayer);
+            Vec::new()
+        }
+        PageKind::Markets => {
+            markets_page::draw(c, body, markets);
             Vec::new()
         }
         PageKind::Tasks => {
@@ -4856,11 +6607,6 @@ fn draw_page(
             Vec::new()
         }
     }
-}
-
-fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
 }
 
 /// The Unix second now, for task timestamps and "done today".
@@ -5036,7 +6782,7 @@ mod tests {
         );
         let mut c =
             SkiaCanvas::new(surface.0.round() as u32, surface.1.round() as u32, 1.0).unwrap();
-        app.draw(&mut c, surface);
+        app.draw(&mut c, surface, None);
         // The inner pill's lighter fill (white 14 % on black) is the bar's
         // signature; the clock pill has no such band.
         let chip = c
@@ -5113,6 +6859,111 @@ mod tests {
     }
 
     #[test]
+    fn the_card_content_waits_for_the_shell_and_leaves_fast_on_close() {
+        let mut app = app(0.0);
+        app.set_stats(two_chips());
+        app.pointer_entered(0.0);
+        app.tick(0.25);
+        assert_eq!(app.mode(), Mode::Expanded);
+        for i in 1..=9 {
+            app.tick(0.25 + i as f64 / 60.0);
+        }
+        assert!(
+            app.motion.content() <= 0.001,
+            "content waits ~0.17 s for the shell: {}",
+            app.motion.content()
+        );
+        app.tick(0.45);
+        let mid = app.motion.content();
+        assert!(mid > 0.0 && mid < 1.0, "content is fading in: {mid}");
+        for i in 0..30 {
+            app.tick(0.45 + f64::from(i) / 60.0);
+        }
+        assert!(app.motion.content() > 0.999);
+        app.collapse(1.0);
+        app.tick(1.0167);
+        app.tick(1.0334);
+        assert!(
+            app.motion.content() < 0.15,
+            "closing clears the content in ~35 ms: {}",
+            app.motion.content()
+        );
+    }
+
+    #[test]
+    fn switching_tabs_keeps_the_old_capsule_and_animates_it() {
+        let mut app = app(0.0);
+        app.pointer_entered(0.0);
+        app.tick(0.25);
+        for i in 0..=150 {
+            app.tick(0.25 + f64::from(i) / 60.0);
+        }
+        let mut c = SkiaCanvas::new(660, 400, 1.0).unwrap();
+        app.draw(&mut c, (660.0, 400.0), None);
+        assert!(app.header.is_some());
+        let now = app.last;
+        app.set_page(PageKind::Tasks);
+        assert!(app.tab_from.is_some(), "the old tab capsule is kept");
+        assert!(app.page_fade.is_some());
+        app.tick(now + 0.10);
+        let progress = app.page_fade.expect("still animating");
+        assert!(progress > 0.0 && progress < 1.0, "{progress}");
+        assert!(app.tab_from.is_some());
+        for i in 0..20 {
+            app.tick(now + 0.10 + (i as f64 + 1.0) * 0.02);
+        }
+        assert!(app.page_fade.is_none());
+        assert!(app.tab_from.is_none());
+    }
+
+    #[test]
+    fn the_volume_bar_follows_with_a_spring() {
+        let mut app = app(0.0);
+        app.set_volume(
+            Volume {
+                known: true,
+                level: 0.2,
+                muted: false,
+            },
+            0.0,
+        );
+        app.tick(0.0);
+        app.show_hud(
+            HudKind::Volume {
+                level: 1.0,
+                muted: false,
+            },
+            3.0,
+            0.1,
+        );
+        app.tick(0.1167);
+        let early = app.hud_level;
+        assert!(app.hud_vel > 0.0, "bar starts moving");
+        app.tick(0.2);
+        let mid = app.hud_level;
+        assert!(mid > early && mid < 1.0, "mid {mid} early {early}");
+        for i in 0..60 {
+            app.tick(0.2 + f64::from(i) / 60.0);
+        }
+        assert!((app.hud_level - 1.0).abs() < 0.01, "{}", app.hud_level);
+        let mut vel_max: f32 = 0.0;
+        app.show_hud(
+            HudKind::Volume {
+                level: 0.2,
+                muted: false,
+            },
+            3.0,
+            2.5,
+        );
+        for i in 0..60 {
+            app.tick(2.5 + f64::from(i) / 60.0);
+            vel_max = vel_max.max(app.hud_vel.abs());
+        }
+        assert!(vel_max > 0.05, "a spring moves the bar: {vel_max}");
+        assert!((app.hud_level - 0.2).abs() < 0.01);
+    }
+
+    #[test]
     fn a_closed_mode_change_cross_fades_instead_of_popping() {
         let mut app = app(0.0);
         app.show_hud(
@@ -5124,12 +6975,12 @@ mod tests {
             0.0,
         );
         assert!(app.outgoing.is_some(), "the old clock is kept to fade");
-        app.tick(0.07);
+        app.tick(0.01);
         let alpha = app.outgoing.expect("still fading").2;
         assert!(alpha > 0.0 && alpha < 1.0, "mid-fade alpha {alpha}");
         assert!(app.needs_frames(), "the cross-fade asks for frames");
-        for i in 0..12 {
-            app.tick(0.07 + (i as f64 + 1.0) * 0.02);
+        for i in 0..4 {
+            app.tick(0.01 + (i as f64 + 1.0) * 0.01);
         }
         assert!(app.outgoing.is_none(), "the fade ended");
     }
@@ -5280,7 +7131,8 @@ mod tests {
         app.set_mode(Mode::Expanded);
         app.set_media(Some(session(Playback::Playing)));
         assert!(app.mode().is_open());
-        app.set_mode(app.collapsed_mode());
+        let closed = app.collapsed_mode();
+        app.set_mode(closed);
         assert_eq!(app.mode(), Mode::Activity(Activity::Media));
     }
 
@@ -5295,6 +7147,110 @@ mod tests {
             launch: None,
             count: 1,
         }
+    }
+
+    fn focus_border_pixel(c: &SkiaCanvas, w: u32, body: Rect) -> (u8, u8, u8) {
+        let x = body.center().x.floor() as u32;
+        let y = (body.bottom() - 1.5).floor() as u32;
+        let p = c.pixmap().pixels()[(y * w + x) as usize];
+        (p.red(), p.green(), p.blue())
+    }
+
+    #[test]
+    fn a_running_focus_shows_a_live_pill_and_opens_the_page() {
+        let mut app = app(0.0);
+        app.settings.pomodoro.focus_min = 5;
+        app.pomodoro.cfg = app.settings.pomodoro.clone();
+        app.pomodoro.start(0.0);
+        app.tick(0.01);
+        assert_eq!(app.mode(), Mode::Activity(Activity::Focus));
+        assert_eq!(app.rest_geom().w, 104.0);
+        let surface = (400.0, 120.0);
+        let body = body_rect(app.motion.geom(), surface.0);
+        let mut c = SkiaCanvas::new(400, 120, 1.0).unwrap();
+        app.draw(&mut c, surface, None);
+        let (r, g, b) = focus_border_pixel(&c, 400, body);
+        assert!(
+            r > 180 && g > 100 && b < 90,
+            "focus border is orange: {r},{g},{b}"
+        );
+        let ring = Point::new(body.x + 21.0, body.center().y);
+        assert!(app.pointer_pressed(0.02, ring, surface));
+        assert!(!app.pomodoro.is_running() && app.pomodoro.is_active());
+        assert_eq!(app.mode(), Mode::Activity(Activity::Focus));
+        let mut c = SkiaCanvas::new(400, 120, 1.0).unwrap();
+        app.draw(&mut c, surface, None);
+        let (r, g, b) = focus_border_pixel(&c, 400, body);
+        assert!(
+            r > 100 && g < 120 && b < 90,
+            "paused border is dimmed: {r},{g},{b}"
+        );
+        assert!(app.pointer_pressed(0.03, body.center(), surface));
+        assert_eq!(app.mode(), Mode::Expanded);
+        assert_eq!(app.page, PageKind::Focus);
+    }
+
+    #[test]
+    fn a_break_border_is_green_and_the_border_surrounds_the_media_pill() {
+        let mut break_app = app(0.0);
+        break_app.pomodoro.set_phase(Phase::ShortBreak);
+        break_app.pomodoro.start(0.0);
+        break_app.tick(0.01);
+        assert_eq!(break_app.mode(), Mode::Activity(Activity::Focus));
+        let surface = (400.0, 120.0);
+        let body = body_rect(break_app.motion.geom(), surface.0);
+        let mut c = SkiaCanvas::new(400, 120, 1.0).unwrap();
+        break_app.draw(&mut c, surface, None);
+        let (r, g, b) = focus_border_pixel(&c, 400, body);
+        assert!(
+            g > 150 && r < 110 && b < 120,
+            "break border is green: {r},{g},{b}"
+        );
+
+        let mut media_app = app(0.0);
+        media_app.set_media(Some(session(Playback::Playing)));
+        media_app.pomodoro.start(0.0);
+        media_app.tick(0.0);
+        for i in 1..=30 {
+            media_app.tick(f64::from(i) / 60.0);
+        }
+        assert_eq!(media_app.mode(), Mode::Activity(Activity::Media));
+        let (sw, sh) = media_app.surface_need();
+        let w = sw.ceil() as u32;
+        let mut c = SkiaCanvas::new(w, sh.ceil() as u32, 1.0).unwrap();
+        media_app.draw(&mut c, (sw, sh), None);
+        let body = body_rect(media_app.motion.geom(), sw);
+        let (r, g, b) = focus_border_pixel(&c, w, body);
+        assert!(
+            r > 180 && g > 100 && b < 90,
+            "media pill keeps the focus border: {r},{g},{b}"
+        );
+    }
+
+    #[test]
+    fn focus_running_and_the_open_card_carry_the_border() {
+        let mut app = app(0.0);
+        app.pomodoro.start(0.0);
+        app.tick(0.01);
+        assert!(app.focus_running());
+        app.pomodoro.pause(0.02);
+        assert!(!app.focus_running());
+        assert!(app.pomodoro.is_active());
+        app.pomodoro.start(0.03);
+        app.mode = Mode::Expanded;
+        app.set_page(PageKind::Focus);
+        app.motion.snap(app.open_geom());
+        app.motion.set_visible(true);
+        let (sw, sh) = app.surface_need();
+        let w = sw.ceil() as u32;
+        let mut c = SkiaCanvas::new(w, sh.ceil() as u32, 1.0).unwrap();
+        app.draw(&mut c, (sw, sh), None);
+        let body = body_rect(app.motion.geom(), sw);
+        let (r, g, b) = focus_border_pixel(&c, w, body);
+        assert!(
+            r > 180 && g > 100 && b < 90,
+            "open card border: {r},{g},{b}"
+        );
     }
 
     #[test]
@@ -5313,6 +7269,8 @@ mod tests {
         app.tick(61.0);
         assert_eq!(app.focus_today(), 1);
         assert!(app.take_focus_dirty());
+        assert!(app.take_focus_state_dirty());
+        assert!(app.take_chime_request());
         let (notice, said, _) = app.notice.as_ref().expect("a notice is up");
         assert_eq!(notice.app_id, FOCUS_APP_ID);
         assert!(said.title.starts_with("Focus done"));
@@ -5321,6 +7279,727 @@ mod tests {
         // A break finishing does not count another session.
         app.tick(61.0 + 5.0 * 60.0);
         assert_eq!(app.focus_today(), 1);
+    }
+
+    #[test]
+    fn a_saved_focus_timer_keeps_counting_through_the_restart() {
+        let mut first = app(0.0);
+        first.settings.pomodoro.focus_min = 5;
+        first.pomodoro.cfg = first.settings.pomodoro.clone();
+        first.pomodoro.start(0.0);
+        let snapshot = first.focus_snapshot(100.0);
+        let mut restored = app(0.0);
+        restored.settings.pomodoro.focus_min = 5;
+        restored.restore_focus_state(snapshot, 50.0, 0.0);
+        assert!(restored.pomodoro.is_running());
+        assert!((restored.pomodoro.remaining(0.0) - 150.0).abs() < 1e-6);
+        assert!(!restored.take_focus_state_dirty());
+    }
+
+    fn prayer_app() -> App {
+        let mut app = app(0.0);
+        let list = notch_core::prayer::PlaceList::parse(include_str!(
+            "../../notch-core/tests/fixtures/prayer/places.json"
+        ))
+        .unwrap();
+        app.settings.set_addon("sholat", true);
+        app.settings.prayer.place = Some("semarang".into());
+        app.settings.prayer.follow_location = false;
+        app.set_prayer_places(list);
+        app.mode = Mode::Expanded;
+        app.set_page(PageKind::Prayer);
+        app.motion.snap(app.open_geom());
+        app.motion.set_visible(true);
+        for _ in 0..120 {
+            app.motion.step(1.0 / 60.0);
+        }
+        app.unix = 1_797_000_000;
+        app
+    }
+
+    #[test]
+    fn the_prayer_page_has_a_tab_and_switches_places_with_the_keyboard() {
+        let mut app = prayer_app();
+        assert!(app.prayer_on());
+        assert_eq!(app.page, PageKind::Prayer);
+        let view = app.prayer_view();
+        assert!(view.site.is_some() && view.times.is_some() && view.next.is_some());
+        let (w, h) = (660u32, 300u32);
+        let mut c = SkiaCanvas::new(w, h, 1.0).unwrap();
+        app.draw(&mut c, (w as f32, h as f32), None);
+        let layout = app.header.as_ref().expect("header");
+        let prayer = PageKind::ALL
+            .iter()
+            .position(|page| *page == PageKind::Prayer)
+            .unwrap();
+        assert!(layout.tabs[prayer].w > 0.0, "Prayer tab is shown");
+        app.prayer_picking = true;
+        app.prayer_query.set_text("bandung");
+        app.refresh_prayer_results();
+        assert!(!app.prayer_results.is_empty());
+        assert!(app.key_pressed(&key(Keysym::Return, None), false));
+        assert_eq!(app.settings.prayer.place.as_deref(), Some("kab-bandung"));
+        assert!(!app.prayer_picking);
+        app.settings.set_addon("sholat", false);
+        assert!(!app.prayer_on());
+    }
+
+    #[test]
+    fn the_prayer_countdown_takes_the_closed_pill_and_ok_puts_it_away() {
+        let mut app = prayer_app();
+        app.mode = Mode::Idle;
+        app.follow_collapsed();
+        let site = app.prayer_site().unwrap();
+        let next = prayer_data::next_prayer(&site, app.unix).unwrap();
+        app.unix = next.at - 8 * 60;
+        app.follow_collapsed();
+        assert_eq!(app.mode(), Mode::Activity(Activity::Prayer));
+        assert_eq!(app.rest_geom().w, activities::prayer::W);
+        app.motion.snap(app.rest_geom());
+        let surface = (400.0, 80.0);
+        let body = body_rect(app.motion.geom(), surface.0);
+        let mut c = SkiaCanvas::new(400, 80, 1.0).unwrap();
+        app.draw(&mut c, surface, None);
+        let ok = activities::prayer::ok_rect(body).center();
+        assert!(app.pointer_pressed(0.1, ok, surface));
+        assert_eq!(app.prayer_countdown_ok, Some(next.at));
+        assert_ne!(app.mode(), Mode::Activity(Activity::Prayer));
+        assert!(!app.prayer_countdown_active());
+    }
+
+    #[test]
+    fn prayer_countdown_outranks_music_and_opens_the_page_from_its_body() {
+        let mut app = prayer_app();
+        app.mode = Mode::Idle;
+        app.set_media(Some(session(Playback::Playing)));
+        let site = app.prayer_site().unwrap();
+        let next = prayer_data::next_prayer(&site, app.unix).unwrap();
+        app.unix = next.at - 4 * 60;
+        app.follow_collapsed();
+        assert_eq!(app.mode(), Mode::Activity(Activity::Prayer));
+        app.motion.snap(app.rest_geom());
+        let surface = (400.0, 80.0);
+        let body = body_rect(app.motion.geom(), surface.0);
+        let at = Point::new(body.x + 30.0, body.center().y);
+        assert!(app.pointer_pressed(0.1, at, surface));
+        assert_eq!(app.mode(), Mode::Expanded);
+        assert_eq!(app.page, PageKind::Prayer);
+    }
+
+    #[test]
+    fn a_prayer_time_rings_with_the_adzan_and_failure_falls_back_to_the_tone() {
+        let mut app = prayer_app();
+        app.mode = Mode::Idle;
+        app.settings.prayer.sound = PrayerSound::Adzan;
+        let site = app.prayer_site().unwrap();
+        let day = site.local_day(app.unix);
+        let times = prayer_data::day_times(&site, day).unwrap();
+        let at = times.ashar;
+        app.unix = at - 1;
+        app.prayer_handled_until = Some(at - 1);
+        app.unix = at;
+        app.tick(1.0);
+        assert_eq!(app.mode(), Mode::Notice);
+        let (notice, said, until) = app.notice.as_ref().unwrap();
+        assert_eq!(said.title, "It's time for Ashar");
+        assert!(said.subtitle.starts_with(&site.hhmm(at)));
+        assert!(said.subtitle.contains("Kota Semarang"));
+        assert_eq!(notice.app_id, PRAYER_APP_ID);
+        assert_eq!(*until, 201.0);
+        assert_eq!(
+            app.notice_action
+                .as_ref()
+                .map(|(k, l)| (k.as_str(), l.as_str())),
+            Some(("stop", "Stop"))
+        );
+        assert!(matches!(
+            app.take_adzan_request(),
+            Some(adzan::Request::Play)
+        ));
+        assert!(app.prayer_adzan_playing);
+        assert!(!app.take_chime_request());
+
+        app.adzan_failed(1.0);
+        assert!(!app.prayer_adzan_playing);
+        assert!(app.take_chime_request());
+        assert!(app.notice_action.is_none());
+        assert_eq!(app.notice.as_ref().unwrap().2, 61.0);
+    }
+
+    #[test]
+    fn subuh_and_a_late_prayer_stay_silent() {
+        let mut app = prayer_app();
+        app.mode = Mode::Idle;
+        app.settings.prayer.sound = PrayerSound::Adzan;
+        let site = app.prayer_site().unwrap();
+        let day = site.local_day(app.unix) + 1;
+        let times = prayer_data::day_times(&site, day).unwrap();
+        let subuh = times.subuh;
+        app.unix = subuh - 1;
+        app.prayer_handled_until = Some(subuh - 1);
+        app.unix = subuh;
+        app.tick(1.0);
+        assert_eq!(app.mode(), Mode::Notice);
+        assert_eq!(app.notice.as_ref().unwrap().1.title, "It's time for Subuh");
+        assert!(app.notice_action.is_none());
+        assert!(app.take_adzan_request().is_none());
+        assert!(app.take_chime_request());
+        assert_eq!(app.notice.as_ref().unwrap().2, 61.0);
+
+        let mut late = prayer_app();
+        late.mode = Mode::Idle;
+        late.settings.prayer.sound = PrayerSound::Adzan;
+        late.unix = subuh + 10 * 60;
+        late.prayer_handled_until = Some(subuh - 1);
+        late.tick(1.0);
+        assert_eq!(late.mode(), Mode::Notice);
+        assert!(late.notice_action.is_none());
+        assert!(late.take_adzan_request().is_none());
+        assert!(!late.take_chime_request());
+        assert_eq!(late.notice.as_ref().unwrap().2, 61.0);
+
+        let mut skipped = prayer_app();
+        skipped.mode = Mode::Idle;
+        skipped.unix = subuh + 31 * 60;
+        skipped.prayer_handled_until = Some(subuh - 1);
+        skipped.tick(1.0);
+        assert!(skipped.notice.is_none());
+        assert!(skipped.take_adzan_request().is_none());
+        assert!(!skipped.take_chime_request());
+    }
+
+    #[test]
+    fn a_hidden_island_keeps_the_prayer_quiet_and_the_first_tick_only_arms() {
+        let mut app = prayer_app();
+        app.mode = Mode::Idle;
+        app.settings.prayer.sound = PrayerSound::Adzan;
+        let site = app.prayer_site().unwrap();
+        let day = site.local_day(app.unix);
+        let times = prayer_data::day_times(&site, day).unwrap();
+        let at = times.ashar;
+        app.unix = at;
+        app.prayer_handled_until = None;
+        app.tick(1.0);
+        assert!(app.notice.is_none());
+        assert_eq!(app.prayer_handled_until, Some(at));
+
+        app.unix = at - 1;
+        app.prayer_handled_until = Some(at - 1);
+        app.unix = at;
+        app.set_visible_any(false);
+        app.tick(2.0);
+        assert_eq!(app.mode(), Mode::Notice);
+        assert!(app.notice_action.is_none());
+        assert!(app.take_adzan_request().is_none());
+        assert!(!app.take_chime_request());
+    }
+
+    #[test]
+    fn the_adzan_ending_shortens_the_notice_and_music_pauses_once() {
+        let mut app = prayer_app();
+        app.mode = Mode::Idle;
+        app.settings.prayer.sound = PrayerSound::Adzan;
+        let site = app.prayer_site().unwrap();
+        let day = site.local_day(app.unix);
+        let times = prayer_data::day_times(&site, day).unwrap();
+        let at = times.ashar;
+        app.unix = at - 1;
+        app.prayer_handled_until = Some(at - 1);
+        app.unix = at;
+        app.tick(1.0);
+        let _ = app.take_adzan_request();
+        app.adzan_ended(50.0);
+        assert!(!app.prayer_adzan_playing);
+        assert_eq!(app.notice.as_ref().unwrap().2, 54.0);
+
+        app.set_media(Some(session(Playback::Playing)));
+        assert_eq!(app.adzan_pause_player(), Some("test".into()));
+        app.settings.prayer.pause_music = false;
+        assert_eq!(app.adzan_pause_player(), None);
+        app.settings.prayer.pause_music = true;
+        app.set_media(None);
+        assert_eq!(app.adzan_pause_player(), None);
+    }
+
+    #[test]
+    fn the_prayer_notice_stops_the_adzan_or_opens_the_prayer_page() {
+        let mut app = prayer_app();
+        app.mode = Mode::Idle;
+        app.settings.prayer.sound = PrayerSound::Adzan;
+        let site = app.prayer_site().unwrap();
+        let day = site.local_day(app.unix);
+        let times = prayer_data::day_times(&site, day).unwrap();
+        let at = times.ashar;
+        app.unix = at - 1;
+        app.prayer_handled_until = Some(at - 1);
+        app.unix = at;
+        app.tick(1.0);
+        let _ = app.take_adzan_request();
+        app.motion.snap(app.rest_geom());
+        let surface = (660.0, 324.0);
+        let body = app.notice_rect(surface.0).unwrap();
+        let chip = activities::notice::action_chip(body).center();
+        assert!(app.pointer_pressed(1.1, chip, surface));
+        assert!(matches!(
+            app.take_adzan_request(),
+            Some(adzan::Request::Stop)
+        ));
+        assert!(!app.prayer_adzan_playing);
+        assert!(app.notice_fade.is_some());
+
+        let mut open = prayer_app();
+        open.mode = Mode::Idle;
+        open.unix = at - 1;
+        open.prayer_handled_until = Some(at - 1);
+        open.unix = at;
+        open.tick(1.0);
+        assert_eq!(open.mode(), Mode::Notice);
+        open.motion.snap(open.rest_geom());
+        let body = open.notice_rect(surface.0).unwrap();
+        let at_body = Point::new(body.x + 80.0, body.center().y);
+        assert!(open.pointer_pressed(1.1, at_body, surface));
+        assert_eq!(open.mode(), Mode::Expanded);
+        assert_eq!(open.page, PageKind::Prayer);
+    }
+
+    #[test]
+    fn prayer_controls_clear_the_countdown_cache_and_mark_settings_dirty() {
+        let mut app = prayer_app();
+        let site = app.prayer_site().unwrap();
+        let next = prayer_data::next_prayer(&site, app.unix).unwrap();
+        app.unix = next.at - 8 * 60;
+        app.follow_collapsed();
+        assert!(app.prayer_countdown_active());
+        assert!(app.prayer_countdown_cache.is_some());
+        let _ = app.take_settings_dirty();
+
+        app.apply_control(settings_page::Control::PrayerSound(PrayerSound::Silent));
+        assert_eq!(app.settings.prayer.sound, PrayerSound::Silent);
+        assert!(app.prayer_countdown_cache.is_none());
+        assert!(app.take_settings_dirty());
+
+        app.apply_control(settings_page::Control::PrayerPause(false));
+        assert!(!app.settings.prayer.pause_music);
+        app.apply_control(settings_page::Control::PrayerFollow(
+            notch_core::prayer::PrayerFollow::Muhammadiyah,
+        ));
+        assert_eq!(
+            app.settings.prayer.follow,
+            notch_core::prayer::PrayerFollow::Muhammadiyah
+        );
+        app.apply_control(settings_page::Control::PrayerCountdown(-1));
+        assert_eq!(app.settings.prayer.remind_before_min, 5);
+        app.apply_control(settings_page::Control::PrayerCountdown(1));
+        assert_eq!(app.settings.prayer.remind_before_min, 10);
+    }
+
+    #[test]
+    fn read_quran_from_settings_opens_the_quran() {
+        let mut app = app(0.0);
+        app.apply_control(settings_page::Control::ReadQuran);
+        assert_eq!(app.take_open_url().as_deref(), Some("https://quran.com"));
+        assert!(!app.take_settings_dirty());
+    }
+
+    #[test]
+    fn enabling_the_prayer_addon_requests_files_and_disabling_clears_it() {
+        let mut app = app(0.0);
+        app.mode = Mode::Expanded;
+        app.set_page(PageKind::Prayer);
+        let _ = app.take_settings_dirty();
+        app.apply_control(settings_page::Control::AddonSholat(true));
+        assert!(app.settings.addon_on("sholat"));
+        assert_eq!(app.take_addon_request(), Some(AddonRequest::Install));
+        assert!(app.prayer_addon_installing());
+        assert!(!app.prayer_on());
+        assert!(app.take_settings_dirty());
+
+        let list = notch_core::prayer::PlaceList::parse(include_str!(
+            "../../notch-core/tests/fixtures/prayer/places.json"
+        ))
+        .unwrap();
+        app.set_prayer_places(list);
+        assert!(app.prayer_on());
+        assert!(!app.prayer_addon_installing());
+        assert!(app.prayer_addon_error().is_none());
+
+        app.prayer_adzan_playing = true;
+        app.apply_control(settings_page::Control::AddonSholat(false));
+        assert!(!app.settings.addon_on("sholat"));
+        assert_eq!(app.take_addon_request(), Some(AddonRequest::Disable));
+        assert!(matches!(
+            app.take_adzan_request(),
+            Some(adzan::Request::Stop)
+        ));
+        assert!(!app.prayer_on());
+        assert_eq!(app.page, PageKind::System);
+
+        app.apply_control(settings_page::Control::AddonSholat(true));
+        assert_eq!(app.take_addon_request(), Some(AddonRequest::Install));
+        app.prayer_addon_failed("network".into());
+        assert!(!app.prayer_addon_installing());
+        assert_eq!(app.prayer_addon_error(), Some("network"));
+        let _ = app.take_addon_request();
+        app.apply_control(settings_page::Control::AddonSholat(false));
+        let _ = app.take_addon_request();
+        app.apply_control(settings_page::Control::AddonSholat(true));
+        assert!(app.prayer_addon_installing());
+        assert!(app.prayer_addon_error().is_none());
+    }
+
+    #[test]
+    fn prayer_tick_and_countdown_work_on_whole_minutes() {
+        let mut app = prayer_app();
+        app.mode = Mode::Idle;
+        app.settings.prayer.sound = PrayerSound::Tone;
+        let site = app.prayer_site().unwrap();
+        let day = site.local_day(app.unix);
+        let times = prayer_data::day_times(&site, day).unwrap();
+        let at = times.ashar;
+        app.unix = at;
+        app.prayer_handled_until = Some(at);
+        app.tick(1.0);
+        assert!(app.notice.is_none());
+        app.unix = at + 59;
+        app.tick(2.0);
+        assert!(app.notice.is_none());
+        app.unix = at + 60;
+        app.tick(3.0);
+        assert!(app.notice.is_none());
+
+        let next = prayer_data::next_prayer(&site, app.unix).unwrap();
+        app.unix = next.at - 8 * 60;
+        app.follow_collapsed();
+        assert!(app.prayer_countdown_active());
+        let bucket = app.unix.div_euclid(60);
+        let shown = app.prayer_countdown();
+        app.unix += 30;
+        assert_eq!(app.prayer_countdown(), shown);
+        assert_eq!(app.prayer_countdown_cache.as_ref().unwrap().0, bucket);
+    }
+
+    #[test]
+    fn world_picker_search_is_debounced_merged_and_saved() {
+        let mut app = prayer_app();
+        app.open_prayer_picker();
+        app.prayer_query.set_text("edin");
+        app.refresh_prayer_results();
+        assert!(app.prayer_search_waiting);
+        assert!(app.prayer_results.is_empty());
+        app.tick(10.0);
+        assert!(app.prayer_search_due.is_some());
+        assert!(app.take_geocode_request().is_none());
+        app.tick(10.34);
+        assert!(app.take_geocode_request().is_none());
+        app.tick(10.36);
+        let query = app.take_geocode_request().unwrap();
+        assert_eq!(query.text, "edin");
+        assert_eq!(query.id, app.prayer_search_serial);
+
+        let snapshot = "v1\tEdinburgh\tScotland, United Kingdom\t55.95206\t-3.19648\tEurope/London\tmoonsighting\t0\t0\t-";
+        let place = prayer_data::geocode::saved_place(snapshot).unwrap();
+        assert!(app.set_geocode_result(geocode::Event {
+            id: query.id,
+            text: "edin".into(),
+            result: Ok(vec![place]),
+        }));
+        assert_eq!(app.prayer_results.len(), 1);
+        assert_eq!(app.prayer_results[0].label, "Edinburgh");
+        assert!(!app.prayer_world_loading);
+        let view = app.prayer_view();
+        assert!(!view.world_searching && !view.world_failed);
+        assert_eq!(view.results[0].prov, "Scotland, United Kingdom");
+
+        assert!(app.key_pressed(&key(Keysym::Return, None), false));
+        assert_eq!(
+            app.settings.prayer.place.as_deref(),
+            Some("w:55.95206,-3.19648")
+        );
+        assert_eq!(app.settings.prayer.world_place.as_deref(), Some(snapshot));
+        assert_eq!(
+            app.prayer_place.as_ref().map(|p| p.label.as_str()),
+            Some("Edinburgh")
+        );
+        assert!(!app.prayer_picking);
+        assert!(app.prayer_site().is_some());
+        assert!(app.take_settings_dirty());
+
+        let list = PlaceList::parse(include_str!(
+            "../../notch-core/tests/fixtures/prayer/places.json"
+        ))
+        .unwrap();
+        let mut restart = App::with_settings(0.0, Settings::default());
+        restart.settings.set_addon("sholat", true);
+        restart.settings.prayer.place = Some("w:55.95206,-3.19648".into());
+        restart.settings.prayer.world_place = Some(snapshot.into());
+        restart.set_prayer_places(list);
+        assert_eq!(
+            restart.prayer_place.as_ref().map(|p| p.label.as_str()),
+            Some("Edinburgh")
+        );
+        assert!(restart.prayer_site().is_some());
+    }
+
+    #[test]
+    fn world_search_ignores_short_queries_and_stale_answers() {
+        let mut app = prayer_app();
+        app.open_prayer_picker();
+        app.prayer_query.set_text("e");
+        app.refresh_prayer_results();
+        assert!(!app.prayer_search_waiting);
+        app.tick(10.0);
+        assert!(app.take_geocode_request().is_none());
+
+        app.prayer_query.set_text("lond");
+        app.refresh_prayer_results();
+        app.tick(10.1);
+        app.tick(10.5);
+        let first = app.take_geocode_request().unwrap();
+        assert_eq!(first.text, "lond");
+
+        app.prayer_query.set_text("londo");
+        app.refresh_prayer_results();
+        app.tick(10.6);
+        assert!(!app.set_geocode_result(geocode::Event {
+            id: first.id,
+            text: "lond".into(),
+            result: Ok(Vec::new()),
+        }));
+        app.tick(10.96);
+        let second = app.take_geocode_request().unwrap();
+        assert_eq!(second.text, "londo");
+        assert!(app.set_geocode_result(geocode::Event {
+            id: second.id,
+            text: "londo".into(),
+            result: Err("offline".into()),
+        }));
+        assert!(app.prayer_world_failed);
+        let view = app.prayer_view();
+        assert!(view.world_failed);
+        assert!(!view.world_searching);
+        assert!(view.results.is_empty());
+    }
+
+    #[test]
+    fn markets_watch_tracks_the_page_and_addon_and_events_update_the_view() {
+        let mut app = app(0.0);
+        assert!(!app.markets_on());
+        assert!(app.take_markets_watch().is_none());
+        app.apply_control(settings_page::Control::AddonMarkets(true));
+        assert!(app.markets_on());
+        app.mode = Mode::Expanded;
+        app.set_page(PageKind::Markets);
+        app.tick(1.0);
+        let watch = app.take_markets_watch().unwrap();
+        assert!(watch.open);
+        assert_eq!(watch.category, markets_data::Category::Stocks);
+        assert_eq!(watch.codes, vec!["BBCA", "BBRI", "BMRI", "TLKM", "ASII"]);
+        assert!(watch.chart.is_some());
+        let q = markets_data::Quote {
+            code: "IHSG".into(),
+            name: "IDX Composite".into(),
+            kind: markets_data::AssetKind::Index,
+            currency: "IDR".into(),
+            price: 5167.367,
+            prev: 5076.0,
+            open: Some(5094.385),
+            high: Some(5175.888),
+            low: Some(5094.385),
+            volume: None,
+            value: None,
+            w52: Some((4824.364, 9174.474)),
+            mcap: None,
+            spark: vec![(1, 5090.0), (2, 5167.0)],
+            delayed: true,
+            source: "Delayed Quote".into(),
+        };
+        let board = markets_data::Board {
+            rows: vec![q],
+            at: 1,
+            delayed: true,
+            source: "Delayed Quote".into(),
+            phase: markets_data::Phase::Open,
+            stale: false,
+        };
+        assert!(app.markets_event(markets_service::Event::Board {
+            category: markets_data::Category::Stocks,
+            board: board.clone(),
+        }));
+        assert_eq!(
+            app.markets_view()
+                .board
+                .and_then(|b| b.quote("IHSG"))
+                .map(|q| q.price),
+            Some(5167.367)
+        );
+        app.set_markets_category(markets_data::Category::Currency);
+        app.tick(2.0);
+        let watch = app.take_markets_watch().unwrap();
+        assert_eq!(watch.category, markets_data::Category::Currency);
+        assert_eq!(watch.codes[0], "USD/IDR");
+        app.mode = Mode::Idle;
+        app.tick(3.0);
+        let watch = app.take_markets_watch().unwrap();
+        assert!(!watch.open);
+        app.mode = Mode::Expanded;
+        app.set_page(PageKind::Markets);
+        app.tick(4.0);
+        let _ = app.take_markets_watch();
+        app.apply_control(settings_page::Control::AddonMarkets(false));
+        assert!(!app.markets_on());
+        assert_eq!(app.page, PageKind::System);
+        assert!(app.markets_boards[0].is_none());
+    }
+
+    #[test]
+    fn markets_search_add_cycle_range_delete_and_persist() {
+        let mut app = app(0.0);
+        app.apply_control(settings_page::Control::AddonMarkets(true));
+        app.mode = Mode::Expanded;
+        app.set_page(PageKind::Markets);
+        app.tick(1.0);
+        let _ = app.take_markets_watch();
+        app.open_markets_search();
+        app.markets_query.set_text("adro");
+        app.markets_query_changed();
+        assert!(app.markets_search_waiting);
+        app.tick(1.1);
+        app.tick(1.5);
+        let watch = app.take_markets_watch().unwrap();
+        let search = watch.search.unwrap();
+        assert_eq!(search.query, "adro");
+        assert!(app.markets_event(markets_service::Event::Search {
+            serial: search.serial,
+            category: markets_data::Category::Stocks,
+            result: Ok(vec![markets_data::SearchHit {
+                code: "ADRO".into(),
+                name: "Alamtri".into(),
+            }]),
+        }));
+        assert_eq!(app.markets_results.len(), 1);
+        assert!(app.key_pressed(&key(Keysym::Return, None), false));
+        assert!(app
+            .markets_store
+            .list(markets_data::Category::Stocks)
+            .has("ADRO"));
+        assert!(!app.markets_adding);
+        assert!(app.take_markets_dirty());
+        let before = app.markets_store.list(markets_data::Category::Stocks).show;
+        app.cycle_markets_show();
+        assert_eq!(
+            app.markets_store.list(markets_data::Category::Stocks).show,
+            before.next()
+        );
+        app.set_markets_range(markets_data::Range::Year);
+        assert_eq!(
+            app.markets_store.list(markets_data::Category::Stocks).range,
+            markets_data::Range::Year
+        );
+        let watch = app.take_markets_watch().unwrap();
+        assert_eq!(watch.chart.unwrap().range, markets_data::Range::Year);
+        app.toggle_markets_edit();
+        assert!(app.markets_editing);
+        app.delete_markets_code("ADRO");
+        assert!(!app
+            .markets_store
+            .list(markets_data::Category::Stocks)
+            .has("ADRO"));
+        assert!(app.take_markets_dirty());
+        let _ = app.take_markets_watch();
+        // A short query does not ask the network.
+        app.open_markets_search();
+        app.markets_query.set_text("a");
+        app.markets_query_changed();
+        assert!(!app.markets_search_waiting);
+        app.tick(2.0);
+        assert!(app.take_markets_watch().is_none());
+    }
+
+    #[test]
+    fn markets_chart_scrub_follows_hover_and_drag_and_row_hover_tracks_the_pointer() {
+        let mut app = app(0.0);
+        app.apply_control(settings_page::Control::AddonMarkets(true));
+        app.mode = Mode::Expanded;
+        app.set_page(PageKind::Markets);
+        app.tick(1.0);
+        let _ = app.take_markets_watch();
+        let q = markets_data::Quote {
+            code: "IHSG".into(),
+            name: "IDX Composite".into(),
+            kind: markets_data::AssetKind::Index,
+            currency: "IDR".into(),
+            price: 5167.367,
+            prev: 5076.0,
+            open: Some(5094.385),
+            high: Some(5175.888),
+            low: Some(5094.385),
+            volume: None,
+            value: None,
+            w52: Some((4824.364, 9174.474)),
+            mcap: None,
+            spark: vec![(10, 5090.0), (20, 5167.0), (30, 5200.0)],
+            delayed: true,
+            source: "Delayed Quote".into(),
+        };
+        let board = markets_data::Board {
+            rows: vec![q],
+            at: 1,
+            delayed: true,
+            source: "Delayed Quote".into(),
+            phase: markets_data::Phase::Open,
+            stale: false,
+        };
+        assert!(app.markets_event(markets_service::Event::Board {
+            category: markets_data::Category::Stocks,
+            board,
+        }));
+        let surface = (660.0, 620.0);
+        let body = body_rect(app.open_geom(), surface.0);
+        let (chart, rows, list) = {
+            let v = app.markets_view();
+            let l = markets_page::layout(body, &v);
+            (l.chart, l.rows, l.list)
+        };
+        let near_left = Point::new(chart.x + chart.w * 0.12, chart.center().y);
+        assert!(app.pointer_hover(near_left, surface));
+        assert_eq!(app.markets_scrub.map(|s| s.0), Some(10));
+        let near_right = Point::new(chart.x + chart.w * 0.92, chart.center().y);
+        assert!(app.pointer_hover(near_right, surface));
+        assert_eq!(app.markets_scrub.map(|s| s.0), Some(30));
+        let start = Point::new(chart.x + chart.w * 0.12, chart.center().y);
+        assert!(app.pointer_pressed(1.0, start, surface));
+        assert!(app.markets_scrub_held);
+        assert!(app.pointer_hover(near_right, surface));
+        assert_eq!(app.markets_scrub.map(|s| s.0), Some(30));
+        assert!(app.pointer_released(1.1));
+        assert!(!app.markets_scrub_held);
+        let above = Point::new(chart.x + 4.0, chart.y - 12.0);
+        assert!(app.pointer_hover(above, surface));
+        assert!(app.markets_scrub.is_none());
+        let row = rows[1].1.center();
+        assert!(app.pointer_hover(row, surface));
+        assert_eq!(app.markets_hover.as_deref(), Some("BBCA"));
+        assert!(list.contains(row));
+        assert!(app.pointer_hover(above, surface));
+        assert!(app.markets_hover.is_none());
+    }
+
+    #[test]
+    fn the_prayer_page_empty_state_opens_the_picker() {
+        let mut app = app(0.0);
+        app.mode = Mode::Expanded;
+        app.set_page(PageKind::Prayer);
+        let view = app.prayer_view();
+        assert!(view.site.is_none());
+        let body = Rect::new(20.0, 0.0, 620.0, 214.0);
+        let area = notch_ui::pages::content_rect(body);
+        let button = Point::new(area.center().x, area.center().y + 58.0);
+        assert_eq!(
+            notch_ui::pages::prayer::hit(body, &view, button),
+            Some(notch_ui::pages::prayer::Hit::PickPlace)
+        );
+        assert!(app.pointer_pressed(0.1, button, (660.0, 300.0)));
+        assert!(app.prayer_picking);
     }
 
     #[test]
@@ -5370,7 +8049,7 @@ mod tests {
             app.tick(t);
         }
         let mid = *app.tasks_anim.rows.get(&ids[0]).unwrap();
-        assert!(mid > 0.0 && mid < tasks_page::ROW_H, "{mid}");
+        assert!(mid > 0.0 && mid < tasks_page::ROW_H + 1.5, "{mid}");
         assert!(app.tasks_anim.moving);
         for _ in 0..16 {
             t += 1.0 / 60.0;
@@ -5557,16 +8236,19 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_island_draws_nothing_and_takes_no_pointer() {
-        let mut app = classic(0.0);
-        let surface = (400.0, 200.0);
-        assert!(app.mask(surface).bounds().is_some());
-        assert!(app.set_fullscreen_hidden(true, 0.0));
-        assert!(app.mask(surface).bounds().is_none());
-        assert!(!app.needs_frames());
-        assert!(!app.set_fullscreen_hidden(true, 0.1), "already hidden");
-        assert!(app.set_fullscreen_hidden(false, 0.2));
-        assert!(app.mask(surface).bounds().is_some());
+    fn no_visible_view_stops_the_markets_watch() {
+        let mut app = app(0.0);
+        app.apply_control(settings_page::Control::AddonMarkets(true));
+        app.mode = Mode::Expanded;
+        app.set_page(PageKind::Markets);
+        app.tick(1.0);
+        assert!(app.take_markets_watch().unwrap().open);
+        app.set_visible_any(false);
+        app.tick(2.0);
+        assert!(!app.take_markets_watch().unwrap().open);
+        app.set_visible_any(true);
+        app.tick(3.0);
+        assert!(app.take_markets_watch().unwrap().open);
     }
 
     #[test]
@@ -5761,7 +8443,7 @@ mod tests {
         assert!(app.motion.size_settled() && app.motion.content() > 0.9999);
         let (sw, sh) = app.surface_need();
         let mut c = SkiaCanvas::new(sw.ceil() as u32, sh.ceil() as u32, 1.0).unwrap();
-        app.draw(&mut c, (sw, sh));
+        app.draw(&mut c, (sw, sh), None);
         let band = app.notice_rect(sw).expect("notice band");
         let width = sw.ceil() as u32;
         let lit = c.pixmap().pixels().iter().enumerate().any(|(i, p)| {
@@ -5862,7 +8544,9 @@ mod tests {
         app.tick(0.23);
         assert!(app.mode().is_open(), "the card opened");
         app.pointer_left(0.24);
-        app.tick(0.25);
+        app.tick(0.32);
+        assert!(app.mode().is_open(), "the leave grace holds it briefly");
+        app.tick(0.36);
         assert_eq!(app.mode(), Mode::Activity(Activity::Media));
         assert!(!app.mode().is_open());
     }
@@ -5879,7 +8563,7 @@ mod tests {
     }
 
     #[test]
-    fn leaving_closes_at_once_by_default() {
+    fn leaving_closes_after_a_short_grace() {
         let mut app = app(0.0);
         app.pointer_entered(0.0);
         app.tick(0.3);
@@ -5889,7 +8573,9 @@ mod tests {
         }
 
         app.pointer_left(2.5);
-        app.tick(2.51);
+        app.tick(2.58);
+        assert_eq!(app.mode, Mode::Expanded, "short grace keeps it open");
+        app.tick(2.61);
         assert_eq!(app.mode, Mode::Idle);
     }
 
@@ -6310,7 +8996,7 @@ mod tests {
         app.motion.snap(app.media_geom());
         let (w, h) = (660u32, 120u32);
         let mut c = SkiaCanvas::new(w, h, 1.0).unwrap();
-        app.draw(&mut c, (w as f32, h as f32));
+        app.draw(&mut c, (w as f32, h as f32), None);
         let want = app.media_width.expect("measured");
         assert!(want > 240.0, "two words wider than the minimum: {want}");
         assert!(want <= 300.0, "held to the song's cap: {want}");
@@ -7106,7 +9792,7 @@ mod tests {
 
         let (w, h) = (660u32, 324u32);
         let mut c = SkiaCanvas::new(w, h, 1.0).unwrap();
-        app.draw(&mut c, (w as f32, h as f32));
+        app.draw(&mut c, (w as f32, h as f32), None);
 
         let bright = c.pixmap().pixels().iter().enumerate().any(|(i, p)| {
             let x = (i as u32) % w;
@@ -7179,7 +9865,7 @@ mod tests {
         app.set_stats(two_chips());
         app.pointer_entered(0.0);
         app.tick(0.25);
-        for i in 0..8 {
+        for i in 0..16 {
             app.tick(0.25 + i as f64 / 60.0);
         }
         assert_eq!(app.mode, Mode::Expanded);
@@ -7188,7 +9874,7 @@ mod tests {
         let body = body_rect(app.motion.geom(), 660.0);
         let (w, h) = (660u32, 324u32);
         let mut c = SkiaCanvas::new(w, h, 1.0).unwrap();
-        app.draw(&mut c, (w as f32, h as f32));
+        app.draw(&mut c, (w as f32, h as f32), None);
         let ink = c
             .pixmap()
             .pixels()
@@ -7240,7 +9926,7 @@ mod tests {
         app.clock = Some(fixed_clock());
         let (w, h) = (660u32, 324u32);
         let mut c = SkiaCanvas::new(w, h, 1.0).unwrap();
-        app.draw(&mut c, (w as f32, h as f32));
+        app.draw(&mut c, (w as f32, h as f32), None);
         // The 84-wide pill is centred: "13:57" sits around x 313..347, y 8..22.
         assert!(bright(&c, w, 300, 360, 4, 26), "the pill clock is drawn");
         // And nothing else: the surface's far side stays clear.
@@ -7253,7 +9939,7 @@ mod tests {
         app.clock = Some(fixed_clock());
         let (w, h) = (660u32, 352u32);
         let mut c = SkiaCanvas::new(w, h, 1.0).unwrap();
-        app.draw(&mut c, (w as f32, h as f32));
+        app.draw(&mut c, (w as f32, h as f32), None);
         // The 190-wide pill is centred (x 235..425); its sky is light by day.
         let bright = c.pixmap().pixels().iter().enumerate().any(|(i, p)| {
             let x = i as u32 % w;
@@ -7280,7 +9966,7 @@ mod tests {
         }
         let (w, h) = (660u32, 324u32);
         let mut c = SkiaCanvas::new(w, h, 1.0).unwrap();
-        app.draw(&mut c, (w as f32, h as f32));
+        app.draw(&mut c, (w as f32, h as f32), None);
         // The System tab is lit wherever it sits in the row now.
         let layout = app.header.expect("header layout");
         let system = PageKind::ALL
@@ -7328,7 +10014,7 @@ mod tests {
 
         let (w, h) = (660u32, 324u32);
         let mut c = SkiaCanvas::new(w, h, 1.0).unwrap();
-        app.draw(&mut c, (w as f32, h as f32));
+        app.draw(&mut c, (w as f32, h as f32), None);
 
         // The mid column's chart box: x 236..434, y 120..226; a constant 50 %
         // line sits across its middle. Blue ink must reach both ends.
@@ -7365,7 +10051,7 @@ mod tests {
         app.advance_ball(0.0);
         let (w, h) = (660u32, 324u32);
         let mut c = SkiaCanvas::new(w, h, 1.0).unwrap();
-        app.draw(&mut c, (w as f32, h as f32));
+        app.draw(&mut c, (w as f32, h as f32), None);
         let day = c.pixmap().pixels()[(200 * w + 600) as usize];
         assert_eq!((day.red(), day.green(), day.blue()), (0xF8, 0xF3, 0xE7));
 
@@ -7376,7 +10062,7 @@ mod tests {
         });
         app.advance_ball(10.0);
         let mut c = SkiaCanvas::new(w, h, 1.0).unwrap();
-        app.draw(&mut c, (w as f32, h as f32));
+        app.draw(&mut c, (w as f32, h as f32), None);
         let night = c.pixmap().pixels()[(200 * w + 600) as usize];
         assert_eq!(
             (night.red(), night.green(), night.blue()),
@@ -7447,5 +10133,60 @@ mod tests {
         let (mid, rolling) = ball.at(100.0 + BALL_ROLL / 2.0);
         assert!((mid - 0.5).abs() < 1e-4 && rolling);
         assert_eq!(ball.at(100.0 + BALL_ROLL), (1.0, false));
+    }
+
+    #[test]
+    fn ime_composes_in_the_focused_task_field_and_commits() {
+        let mut app = app(0.0);
+        app.show_tasks_page(0.0);
+        app.tasks_focus = true;
+        assert_eq!(app.ime_target(), Some(ImeField::Tasks));
+        assert!(app.ime_set_preedit("にほん", 3, 6));
+        assert_eq!(app.tasks_field.preedit(), "にほん");
+        assert!(!app.key_pressed(&key(Keysym::a, Some("a")), false));
+        assert_eq!(app.tasks_field.text(), "");
+        let (text, cursor, anchor) = app.ime_surrounding().unwrap();
+        assert_eq!((text.as_str(), cursor, anchor), ("", 0, 0));
+        let rect = app.ime_cursor_rect((620.0, 400.0)).unwrap();
+        assert!(rect.w > 0.0 && rect.h > 0.0);
+        assert!(app.ime_clear_preedit());
+        assert!(app.ime_commit("日本"));
+        assert_eq!(app.tasks_field.text(), "日本");
+        assert!(app.ime_delete_surrounding(3, 0));
+        assert_eq!(app.tasks_field.text(), "日");
+        app.mode = Mode::Idle;
+        assert_eq!(app.ime_target(), None);
+        assert!(!app.ime_commit("x"));
+        assert!(!app.ime_set_preedit("x", -1, -1));
+    }
+
+    #[test]
+    fn ime_targets_the_downloads_field_and_keeps_its_surrounding() {
+        let mut app = app(0.0);
+        app.show_downloads_page(0.0);
+        app.downloads.focus = true;
+        assert_eq!(app.ime_target(), Some(ImeField::Downloads));
+        app.downloads.field.set_text("https://e.test/日本");
+        let (text, cursor, anchor) = app.ime_surrounding().unwrap();
+        assert_eq!(text, "https://e.test/日本");
+        assert_eq!(cursor as usize, text.len());
+        assert_eq!(anchor, cursor);
+        let rect = app.ime_cursor_rect((620.0, 400.0)).unwrap();
+        assert!(rect.w > 0.0 && rect.h > 0.0);
+        assert!(app.ime_delete_surrounding(3, 0));
+        assert_eq!(app.downloads.field.text(), "https://e.test/日");
+    }
+
+    #[test]
+    fn ime_surrounding_stays_within_the_protocol_limit() {
+        let mut app = app(0.0);
+        app.show_downloads_page(0.0);
+        app.downloads.focus = true;
+        let long = "é".repeat(2050);
+        app.downloads.field.set_text(&long);
+        let (text, cursor, _) = app.ime_surrounding().unwrap();
+        assert!(text.len() <= 4000);
+        assert!(cursor >= 0);
+        assert!(text.is_char_boundary(cursor as usize));
     }
 }

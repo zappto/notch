@@ -8,6 +8,8 @@
 
 use crate::themes::Theme;
 use notch_core::pomodoro::PomodoroConfig;
+pub use notch_core::prayer::PrayerFollow;
+use std::collections::BTreeMap;
 
 pub const SETTINGS_VERSION: u32 = 1;
 
@@ -81,6 +83,64 @@ impl IdleStyle {
     }
 }
 
+/// What plays when a prayer's time comes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrayerSound {
+    Adzan,
+    #[default]
+    Tone,
+    Silent,
+}
+
+impl PrayerSound {
+    pub fn name(self) -> &'static str {
+        match self {
+            PrayerSound::Adzan => "adzan",
+            PrayerSound::Tone => "tone",
+            PrayerSound::Silent => "silent",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "adzan" => Some(PrayerSound::Adzan),
+            "tone" => Some(PrayerSound::Tone),
+            "silent" => Some(PrayerSound::Silent),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrayerSettings {
+    /// Stable id in the add-on's place list, or `w:` for a world city.
+    pub place: Option<String>,
+    /// A picked world city kept as a single-line snapshot (name/lat/lng/tz).
+    pub world_place: Option<String>,
+    /// Let the system location pick the place when available; manual pick
+    /// turns this off.
+    pub follow_location: bool,
+    pub sound: PrayerSound,
+    /// Minutes before each prayer the island counts down (0 = no countdown).
+    pub remind_before_min: u32,
+    pub pause_music: bool,
+    pub follow: PrayerFollow,
+}
+
+impl Default for PrayerSettings {
+    fn default() -> Self {
+        Self {
+            place: None,
+            world_place: None,
+            follow_location: true,
+            sound: PrayerSound::Tone,
+            remind_before_min: 10,
+            pause_music: true,
+            follow: PrayerFollow::Kemenag,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub version: u32,
@@ -108,8 +168,14 @@ pub struct Settings {
     pub lyrics_romanize: bool,
     /// Hide the island while the focused window is fullscreen.
     pub hide_in_fullscreen: bool,
+    /// A soft system sound when a Focus phase ends.
+    pub sounds: bool,
     /// The Focus page's lengths and auto-start switches.
     pub pomodoro: PomodoroConfig,
+    /// Prayer times settings (the `sholat` add-on).
+    pub prayer: PrayerSettings,
+    /// Add-on choices by id (`sholat`, later the rest of Q11).
+    pub addons: BTreeMap<String, bool>,
     /// Be the desktop's notification server when no other one owns the bus.
     pub notifications: bool,
     /// The volume, power and Bluetooth pop-ups (`settings.rs:98-100`).
@@ -131,7 +197,7 @@ impl Default for Settings {
             idle_style: IdleStyle::Clock,
             use_24h: true,
             hover_delay_ms: 220,
-            collapse_delay_ms: 0,
+            collapse_delay_ms: 100,
             expanded_width: 620.0,
             system_history: true,
             lyrics: true,
@@ -139,7 +205,10 @@ impl Default for Settings {
             lyrics_youtube: true,
             lyrics_romanize: false,
             hide_in_fullscreen: false,
+            sounds: true,
             pomodoro: PomodoroConfig::default(),
+            prayer: PrayerSettings::default(),
+            addons: BTreeMap::new(),
             notifications: true,
             hud_volume: true,
             hud_power: true,
@@ -225,6 +294,11 @@ impl Settings {
                         out.hide_in_fullscreen = v;
                     }
                 }
+                "sounds" => {
+                    if let Ok(v) = value.parse() {
+                        out.sounds = v;
+                    }
+                }
                 "focus_min" => {
                     if let Ok(v) = value.parse() {
                         out.pomodoro.focus_min = v;
@@ -284,6 +358,43 @@ impl Settings {
                         .map(String::from)
                         .collect();
                 }
+                "prayer_place" => {
+                    out.prayer.place = (!value.is_empty()).then(|| value.to_string());
+                }
+                "prayer_world_place" => {
+                    out.prayer.world_place = (!value.is_empty()).then(|| value.to_string());
+                }
+                "prayer_follow_location" => {
+                    if let Ok(v) = value.parse() {
+                        out.prayer.follow_location = v;
+                    }
+                }
+                "prayer_sound" => {
+                    if let Some(sound) = PrayerSound::from_name(value) {
+                        out.prayer.sound = sound;
+                    }
+                }
+                "prayer_remind_before_min" => {
+                    if let Ok(v) = value.parse() {
+                        out.prayer.remind_before_min = v;
+                    }
+                }
+                "prayer_pause_music" => {
+                    if let Ok(v) = value.parse() {
+                        out.prayer.pause_music = v;
+                    }
+                }
+                "prayer_follow" => match value.trim().to_ascii_lowercase().as_str() {
+                    "kemenag" => out.prayer.follow = PrayerFollow::Kemenag,
+                    "muhammadiyah" => out.prayer.follow = PrayerFollow::Muhammadiyah,
+                    _ => {}
+                },
+                _ if key.starts_with("addon_") => {
+                    if let Ok(v) = value.parse::<bool>() {
+                        out.addons
+                            .insert(key.trim_start_matches("addon_").to_string(), v);
+                    }
+                }
                 "hover_delay_ms" => {
                     if let Ok(v) = value.parse() {
                         out.hover_delay_ms = v;
@@ -311,7 +422,7 @@ impl Settings {
     /// after them.
     pub fn write(&self) -> String {
         let mut out = format!(
-            "version = {}\ntheme = {}\nidle_style = {}\nuse_24h = {}\nsystem_history = {}\nlyrics = {}\nlyrics_offset_ms = {}\nlyrics_youtube = {}\nlyrics_romanize = {}\nhide_in_fullscreen = {}\nfocus_min = {}\nshort_break_min = {}\nlong_break_min = {}\nlong_every = {}\nauto_start_breaks = {}\nauto_start_focus = {}\nnotifications = {}\nhud_volume = {}\nhud_power = {}\nhud_bluetooth = {}\nhover_delay_ms = {}\ncollapse_delay_ms = {}\nexpanded_width = {}\ntray_order = {}\n",
+            "version = {}\ntheme = {}\nidle_style = {}\nuse_24h = {}\nsystem_history = {}\nlyrics = {}\nlyrics_offset_ms = {}\nlyrics_youtube = {}\nlyrics_romanize = {}\nhide_in_fullscreen = {}\nsounds = {}\nfocus_min = {}\nshort_break_min = {}\nlong_break_min = {}\nlong_every = {}\nauto_start_breaks = {}\nauto_start_focus = {}\nprayer_place = {}\nprayer_world_place = {}\nprayer_follow_location = {}\nprayer_sound = {}\nprayer_remind_before_min = {}\nprayer_pause_music = {}\nprayer_follow = {}\nnotifications = {}\nhud_volume = {}\nhud_power = {}\nhud_bluetooth = {}\nhover_delay_ms = {}\ncollapse_delay_ms = {}\nexpanded_width = {}\ntray_order = {}\n",
             self.version,
             self.theme.name(),
             self.idle_style.name(),
@@ -322,12 +433,23 @@ impl Settings {
             self.lyrics_youtube,
             self.lyrics_romanize,
             self.hide_in_fullscreen,
+            self.sounds,
             self.pomodoro.focus_min,
             self.pomodoro.short_break_min,
             self.pomodoro.long_break_min,
             self.pomodoro.long_every,
             self.pomodoro.auto_start_breaks,
             self.pomodoro.auto_start_focus,
+            self.prayer.place.as_deref().unwrap_or(""),
+            self.prayer.world_place.as_deref().unwrap_or(""),
+            self.prayer.follow_location,
+            self.prayer.sound.name(),
+            self.prayer.remind_before_min,
+            self.prayer.pause_music,
+            match self.prayer.follow {
+                PrayerFollow::Kemenag => "kemenag",
+                PrayerFollow::Muhammadiyah => "muhammadiyah",
+            },
             self.notifications,
             self.hud_volume,
             self.hud_power,
@@ -337,6 +459,9 @@ impl Settings {
             self.expanded_width,
             self.tray_order.join(","),
         );
+        for (id, on) in &self.addons {
+            out.push_str(&format!("addon_{id} = {on}\n"));
+        }
         for (key, value) in &self.extra {
             out.push_str(&format!("{key} = {value}\n"));
         }
@@ -354,6 +479,7 @@ impl Settings {
         self.expanded_width = self.expanded_width.clamp(480.0, 900.0);
         self.hover_delay_ms = self.hover_delay_ms.min(2000);
         self.collapse_delay_ms = self.collapse_delay_ms.min(5000);
+        self.prayer.remind_before_min = self.prayer.remind_before_min.min(60);
         self
     }
 
@@ -366,6 +492,14 @@ impl Settings {
         f64::from(self.collapse_delay_ms) / 1000.0
     }
 
+    pub fn addon_on(&self, id: &str) -> bool {
+        self.addons.get(id).copied().unwrap_or(false)
+    }
+
+    pub fn set_addon(&mut self, id: &str, on: bool) {
+        self.addons.insert(id.to_string(), on);
+    }
+
     /// Whether a key this build does not know is carried in the file.
     pub fn unknown_keys(&self) -> &[(String, String)] {
         &self.extra
@@ -375,6 +509,14 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sounds_defaults_on_and_round_trips() {
+        assert!(Settings::default().sounds);
+        let settings = Settings::parse("sounds = false");
+        assert!(!settings.sounds);
+        assert!(!Settings::parse(&settings.write()).sounds);
+    }
 
     #[test]
     fn the_tray_order_round_trips() {
@@ -395,13 +537,60 @@ mod tests {
     }
 
     #[test]
+    fn prayer_defaults_follow_location_with_a_tone_ten_minutes_before() {
+        let p = Settings::default().prayer;
+        assert_eq!(
+            (
+                p.place,
+                p.follow_location,
+                p.sound,
+                p.remind_before_min,
+                p.pause_music
+            ),
+            (None, true, PrayerSound::Tone, 10, true)
+        );
+        assert_eq!(p.follow, PrayerFollow::Kemenag);
+        let s = Settings::parse(
+            "prayer_place = jakarta\nprayer_follow_location = false\nprayer_sound = adzan\nprayer_remind_before_min = 600\nprayer_pause_music = false\nprayer_follow = muhammadiyah\n",
+        );
+        assert_eq!(s.prayer.place.as_deref(), Some("jakarta"));
+        assert!(!s.prayer.follow_location);
+        assert_eq!(s.prayer.sound, PrayerSound::Adzan);
+        assert_eq!(s.prayer.remind_before_min, 60);
+        assert!(!s.prayer.pause_music);
+        assert_eq!(s.prayer.follow, PrayerFollow::Muhammadiyah);
+        assert_eq!(Settings::parse(&s.write()).prayer, s.prayer);
+    }
+
+    #[test]
+    fn a_world_place_snapshot_round_trips() {
+        let snapshot = "v1\tEdinburgh\tScotland, United Kingdom\t55.95206\t-3.19648\tEurope/London\tmoonsighting\t0\t0\t-";
+        let s = Settings::parse(&format!(
+            "prayer_place = w:55.95206,-3.19648\nprayer_world_place = {snapshot}\n"
+        ));
+        assert_eq!(s.prayer.place.as_deref(), Some("w:55.95206,-3.19648"));
+        assert_eq!(s.prayer.world_place.as_deref(), Some(snapshot));
+        assert_eq!(Settings::parse(&s.write()).prayer, s.prayer);
+    }
+
+    #[test]
+    fn addon_choices_round_trip() {
+        let mut s = Settings::default();
+        assert!(!s.addon_on("sholat"));
+        s.set_addon("sholat", true);
+        let back = Settings::parse(&s.write());
+        assert!(back.addon_on("sholat"));
+        assert!(!back.addon_on("other"));
+    }
+
+    #[test]
     fn the_defaults_are_the_references() {
         let s = Settings::default();
         assert_eq!(s.version, SETTINGS_VERSION);
         assert_eq!(s.theme, Theme::Classic);
         assert_eq!(s.idle_style, IdleStyle::Clock);
         assert!(s.use_24h && s.system_history);
-        assert_eq!((s.hover_delay_ms, s.collapse_delay_ms), (220, 0));
+        assert_eq!((s.hover_delay_ms, s.collapse_delay_ms), (220, 100));
         assert_eq!(s.expanded_width, 620.0);
     }
 

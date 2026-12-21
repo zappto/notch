@@ -298,19 +298,31 @@ fn ink_on(fill: Color) -> Color {
     }
 }
 
-fn volume_pill(c: &mut impl Canvas, body: Rect, exact: f32, muted: bool, shown: f32, cy: f32) {
-    speaker(
-        c,
-        Rect::new(body.x + GLYPH_X, cy - GLYPH / 2.0, GLYPH, GLYPH),
-        if muted || exact <= 0.001 {
-            None
-        } else if exact < 0.5 {
-            Some(1)
-        } else {
-            Some(2)
-        },
-        palette::TEXT,
-    );
+fn speaker_state(shown: f32, muted: bool) -> (f32, f32, f32, f32) {
+    let lvl = shown.clamp(0.0, 1.0);
+    let waves = (lvl / 0.30).min(1.0) + ((lvl - 0.30) / 0.50).clamp(0.0, 1.0);
+    let cross = if muted {
+        1.0
+    } else {
+        (1.0 - lvl / 0.03).clamp(0.0, 1.0)
+    };
+    let scale = if muted { 0.85 } else { 0.85 + 0.15 * lvl };
+    let alpha = if muted { 0.6 } else { 0.6 + 0.4 * lvl };
+    (waves, cross, scale, alpha)
+}
+
+fn volume_pill(c: &mut impl Canvas, body: Rect, _exact: f32, muted: bool, shown: f32, cy: f32) {
+    let (waves, cross, scale, alpha) = speaker_state(shown, muted);
+    c.with_alpha(alpha, |c| {
+        speaker(
+            c,
+            Rect::new(body.x + GLYPH_X, cy - GLYPH / 2.0, GLYPH, GLYPH),
+            waves,
+            cross,
+            scale,
+            palette::TEXT,
+        );
+    });
     let style = value_style();
     let slot = c
         .measure("100%", &style, 200.0)
@@ -332,7 +344,7 @@ fn volume_pill(c: &mut impl Canvas, body: Rect, exact: f32, muted: bool, shown: 
     let value = if muted {
         "Muted".to_string()
     } else {
-        format!("{}%", (exact * 100.0).round() as i32)
+        format!("{}%", (shown.clamp(0.0, 1.0) * 100.0).round() as i32)
     };
     c.text(
         &value,
@@ -341,20 +353,18 @@ fn volume_pill(c: &mut impl Canvas, body: Rect, exact: f32, muted: bool, shown: 
     );
 }
 
-fn volume_classic(c: &mut impl Canvas, body: Rect, exact: f32, muted: bool, shown: f32, cy: f32) {
-    let icon = if muted || exact <= 0.001 {
-        Icon::VolumeMute
-    } else if exact < 0.5 {
-        Icon::VolumeLow
-    } else {
-        Icon::Volume
-    };
-    icons::draw(
-        c,
-        icon,
-        Rect::new(body.x + 16.0, cy - 10.0, 20.0, 20.0),
-        palette::TEXT,
-    );
+fn volume_classic(c: &mut impl Canvas, body: Rect, _exact: f32, muted: bool, shown: f32, cy: f32) {
+    let (waves, cross, scale, alpha) = speaker_state(shown, muted);
+    c.with_alpha(alpha, |c| {
+        speaker(
+            c,
+            Rect::new(body.x + 16.0, cy - 10.0, 20.0, 20.0),
+            waves,
+            cross,
+            scale,
+            palette::TEXT,
+        );
+    });
     // The bar stops 62 DIPs short so "100%" and "Muted" keep a gap.
     let bar = Rect::new(body.x + 48.0, cy - 3.0, body.w - 48.0 - 62.0, 6.0);
     c.fill_rrect(bar, 3.0, palette::TRACK);
@@ -369,7 +379,7 @@ fn volume_classic(c: &mut impl Canvas, body: Rect, exact: f32, muted: bool, show
     let value = if muted {
         "Muted".to_string()
     } else {
-        format!("{}%", (exact * 100.0).round() as i32)
+        format!("{}%", (shown.clamp(0.0, 1.0) * 100.0).round() as i32)
     };
     c.text(
         &value,
@@ -382,9 +392,10 @@ fn volume_classic(c: &mut impl Canvas, body: Rect, exact: f32, muted: bool, show
 
 /// The speaker: a filled cone with `waves` sound waves or a cross when
 /// `None` (`pill/hud.rs:143-175`).
-fn speaker(c: &mut impl Canvas, r: Rect, waves: Option<u8>, color: Color) {
+fn speaker(c: &mut impl Canvas, r: Rect, waves: f32, cross: f32, scale: f32, color: Color) {
     let s = r.w / 16.0;
-    let (x, cy) = (r.x, r.center().y);
+    let (cx, cy) = (r.x + r.w / 2.0, r.center().y);
+    let at = |dx: f32, dy: f32| Point::new(cx + (dx - 8.0) * s * scale, cy + dy * s * scale);
     let pts = [
         (1.0, -3.0),
         (4.0, -3.0),
@@ -395,7 +406,7 @@ fn speaker(c: &mut impl Canvas, r: Rect, waves: Option<u8>, color: Color) {
     ];
     let mut cone: Vec<crate::canvas::Seg> = Vec::with_capacity(7);
     for (i, (dx, dy)) in pts.iter().enumerate() {
-        let p = Point::new(x + dx * s, cy + dy * s);
+        let p = at(*dx, *dy);
         cone.push(if i == 0 {
             crate::canvas::Seg::MoveTo(p)
         } else {
@@ -403,36 +414,31 @@ fn speaker(c: &mut impl Canvas, r: Rect, waves: Option<u8>, color: Color) {
         });
     }
     cone.push(crate::canvas::Seg::Close);
-    c.path(&cone, Some(color), Some((color, 0.75 * s)));
-    let w = 1.5 * s;
-    match waves {
-        Some(n) => {
-            let center = Point::new(x + 8.5 * s, cy);
-            for i in 0..n {
-                c.arc(
-                    center,
-                    (4.0 + 3.2 * i as f32) * s,
-                    40.0 / 360.0,
-                    100.0 / 360.0,
-                    color,
-                    w,
-                );
+    c.path(&cone, Some(color), Some((color, 0.75 * s * scale)));
+    let w = 1.5 * s * scale;
+    if cross > 0.01 {
+        let (ox, d) = (4.5, 2.5);
+        c.with_alpha(cross, |c| {
+            c.line(at(8.0 + ox - d, -d), at(8.0 + ox + d, d), color, w);
+            c.line(at(8.0 + ox - d, d), at(8.0 + ox + d, -d), color, w);
+        });
+    }
+    if waves > 0.01 {
+        let center = at(8.5, 0.0);
+        for i in 0..2 {
+            let a = (waves - i as f32).clamp(0.0, 1.0);
+            if a > 0.01 {
+                c.with_alpha(a, |c| {
+                    c.arc(
+                        center,
+                        (4.0 + 3.2 * i as f32) * s * scale,
+                        40.0 / 360.0,
+                        100.0 / 360.0,
+                        color,
+                        w,
+                    );
+                });
             }
-        }
-        None => {
-            let (cx, d) = (x + 12.5 * s, 2.5 * s);
-            c.line(
-                Point::new(cx - d, cy - d),
-                Point::new(cx + d, cy + d),
-                color,
-                w,
-            );
-            c.line(
-                Point::new(cx - d, cy + d),
-                Point::new(cx + d, cy - d),
-                color,
-                w,
-            );
         }
     }
 }
@@ -500,6 +506,27 @@ fn battery_cluster(c: &mut impl Canvas, right: f32, cy: f32, percent: u8, chargi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_speaker_waves_follow_the_smoothed_level() {
+        let (waves, cross, scale, alpha) = speaker_state(0.0, false);
+        assert_eq!(waves, 0.0);
+        assert_eq!(cross, 1.0);
+        assert!((scale - 0.85).abs() < 1e-4);
+        assert!((alpha - 0.6).abs() < 1e-4);
+        let (waves, cross, scale, alpha) = speaker_state(1.0, false);
+        assert!((waves - 2.0).abs() < 1e-4);
+        assert_eq!(cross, 0.0);
+        assert!((scale - 1.0).abs() < 1e-4);
+        assert!((alpha - 1.0).abs() < 1e-4);
+        let (waves, _, _, _) = speaker_state(0.3, false);
+        assert!((waves - 1.0).abs() < 0.02);
+        let (waves, cross, scale, alpha) = speaker_state(0.5, true);
+        assert!(waves > 0.0);
+        assert_eq!(cross, 1.0);
+        assert!((scale - 0.85).abs() < 1e-4);
+        assert!((alpha - 0.6).abs() < 1e-4);
+    }
 
     #[test]
     fn the_sizes_are_the_references() {

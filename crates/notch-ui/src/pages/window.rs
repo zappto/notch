@@ -10,6 +10,7 @@ use notch_core::data::fan::{self, FanState};
 use notch_core::geom::{palette, Color, Point, Rect};
 
 use crate::canvas::{Canvas, TextStyle, Weight};
+use crate::pages::prayer;
 use crate::pages::settings::{self as settings_page, Control as IslandControl};
 use crate::settings::{IdleStyle, Settings};
 use crate::themes::Theme;
@@ -39,17 +40,21 @@ const PANEL: Color = Color::rgb(0x18, 0x18, 0x1D);
 pub enum Section {
     Appearance,
     Island,
+    Addons,
     Focus,
+    Prayer,
     Popups,
     Fan,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 8] = [
         Section::Appearance,
         Section::Island,
+        Section::Addons,
         Section::Focus,
+        Section::Prayer,
         Section::Popups,
         Section::Fan,
         Section::About,
@@ -59,13 +64,30 @@ impl Section {
         match self {
             Section::Appearance => "Appearance",
             Section::Island => "Island",
+            Section::Addons => "Add-ons",
             Section::Focus => "Focus",
+            Section::Prayer => "Prayer times",
             Section::Popups => "Pop-ups",
             Section::Fan => "Fan",
             Section::About => "About",
         }
     }
+
+    /// Prayer times has a section only while the add-on is on and loaded.
+    pub fn shown(self, prayer_on: bool) -> bool {
+        self != Section::Prayer || prayer_on
+    }
 }
+
+/// What the Add-ons section says about the install worker.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AddonView<'a> {
+    pub installing: bool,
+    pub error: Option<&'a str>,
+}
+
+const PRAYER_SOUNDS: [&str; 3] = ["Adzan", "Tone", "Silent"];
+const PRAYER_FOLLOWS: [&str; 2] = ["Kemenag", "Muhammadiyah (KHGT)"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Control {
@@ -107,6 +129,10 @@ fn picker_rect(row: Rect) -> Rect {
     )
 }
 
+fn action_rect(row: Rect) -> Rect {
+    Rect::new(row.right() - 100.0, row.center().y - 13.0, 100.0, 26.0)
+}
+
 fn stepper_rects(row: Rect) -> (Rect, Rect, Rect) {
     let total = 2.0 * STEP_BTN + 2.0 * 6.0 + STEP_VALUE_W;
     let x = row.right() - total;
@@ -133,7 +159,14 @@ pub fn draw(
     section: Section,
     size: (f32, f32),
     fan: Option<&FanState>,
+    prayer_on: bool,
+    addons: AddonView<'_>,
 ) {
+    let section = if section.shown(prayer_on) {
+        section
+    } else {
+        Section::Addons
+    };
     c.fill_rect(Rect::new(0.0, 0.0, size.0, size.1), SHELL);
     c.fill_rect(Rect::new(0.0, 0.0, SIDEBAR_W, size.1), PANEL);
 
@@ -144,7 +177,11 @@ pub fn draw(
             .weight(Weight::Semibold)
             .color(palette::TEXT),
     );
-    for (i, item) in Section::ALL.iter().enumerate() {
+    for (i, item) in Section::ALL
+        .iter()
+        .filter(|item| item.shown(prayer_on))
+        .enumerate()
+    {
         let r = nav_rect(i);
         if *item == section {
             c.fill_rrect(r, 8.0, palette::SURFACE);
@@ -263,6 +300,111 @@ pub fn draw(
                 settings.system_history,
             );
         }
+        Section::Addons => {
+            let row = row_rect(CONTENT_Y);
+            settings_page::switch_row(c, row, "Prayer times", settings.addon_on("sholat"));
+            let markets_row = row_rect(CONTENT_Y + ROW_H);
+            settings_page::switch_row(c, markets_row, "Markets", settings.addon_on("markets"));
+            c.text(
+                "Stocks, currency rates and crypto from Yahoo Finance (delayed).",
+                Rect::new(markets_row.x, markets_row.y + ROW_H, markets_row.w, 22.0),
+                &TextStyle::footnote().color(palette::TEXT_DIM),
+            );
+            let (status, color) = if addons.installing {
+                (
+                    "Downloading the add-on files…".to_string(),
+                    palette::TEXT_DIM,
+                )
+            } else if let Some(error) = addons.error {
+                (format!("Download failed: {error}"), palette::RED)
+            } else if prayer_on {
+                (
+                    "Installed — today's times and reminders are on.".to_string(),
+                    palette::TEXT_DIM,
+                )
+            } else if settings.addon_on("sholat") {
+                (
+                    "Waiting for the add-on files.".to_string(),
+                    palette::TEXT_DIM,
+                )
+            } else {
+                (
+                    "Today's times for your city and a reminder in the island (~1 MB).".to_string(),
+                    palette::TEXT_DIM,
+                )
+            };
+            c.text(
+                &status,
+                Rect::new(row.x, row.y + 2.0 * ROW_H + 22.0, row.w, 24.0),
+                &TextStyle::footnote().color(color),
+            );
+        }
+        Section::Prayer => {
+            let mut y = CONTENT_Y;
+            let row = row_rect(y);
+            title(c, row, "Follow");
+            settings_page::picker(
+                c,
+                picker_rect(row),
+                &PRAYER_FOLLOWS,
+                prayer::follow_index(settings.prayer.follow),
+            );
+            y += ROW_H;
+            let row = row_rect(y);
+            title(c, row, "Sound");
+            settings_page::picker(
+                c,
+                picker_rect(row),
+                &PRAYER_SOUNDS,
+                prayer::sound_index(settings.prayer.sound),
+            );
+            y += ROW_H;
+            settings_page::switch_row(
+                c,
+                row_rect(y),
+                "Pause music for the adzan",
+                settings.prayer.pause_music,
+            );
+            y += ROW_H;
+            let row = row_rect(y);
+            title(c, row, "Countdown before each prayer");
+            let (minus, value, plus) = stepper_rects(row);
+            step_button(c, minus, "-");
+            c.fill_rrect(value, 8.0, palette::SURFACE);
+            let count = if settings.prayer.remind_before_min == 0 {
+                "Off".to_string()
+            } else {
+                format!("{} min", settings.prayer.remind_before_min)
+            };
+            c.text_centered(
+                &count,
+                value,
+                &TextStyle::body()
+                    .tabular(true)
+                    .align(crate::canvas::Align::Center)
+                    .color(palette::TEXT),
+            );
+            step_button(c, plus, "+");
+            y += ROW_H;
+            let row = row_rect(y);
+            title(c, row, "Read Quran");
+            let open = action_rect(row);
+            c.fill_rrect(open, 8.0, palette::SURFACE);
+            c.text_centered(
+                "Open",
+                open,
+                &TextStyle::body()
+                    .weight(Weight::Medium)
+                    .align(crate::canvas::Align::Center)
+                    .color(palette::TEXT),
+            );
+            y += ROW_H;
+            c.text(
+                "Pick a place by hand on the island's Prayer page.",
+                Rect::new(content_x(), y + 4.0, content_w(), 20.0),
+                &TextStyle::footnote().color(palette::TEXT_FAINT),
+            );
+        }
         Section::Focus => {
             let mut y = CONTENT_Y;
             for (label, minutes) in [
@@ -314,6 +456,8 @@ pub fn draw(
                 "Start focus automatically",
                 settings.pomodoro.auto_start_focus,
             );
+            y += ROW_H;
+            settings_page::switch_row(c, row_rect(y), "Sounds", settings.sounds);
         }
         Section::Popups => {
             // The reference's three switches, over its group caption
@@ -402,12 +546,22 @@ pub fn hit(
     section: Section,
     at: Point,
     fan: Option<&FanState>,
+    prayer_on: bool,
 ) -> Option<Control> {
-    for (i, item) in Section::ALL.iter().enumerate() {
+    for (i, item) in Section::ALL
+        .iter()
+        .filter(|item| item.shown(prayer_on))
+        .enumerate()
+    {
         if nav_rect(i).contains(at) {
             return Some(Control::Section(*item));
         }
     }
+    let section = if section.shown(prayer_on) {
+        section
+    } else {
+        Section::Addons
+    };
     match section {
         Section::Appearance => {
             let mut y = CONTENT_Y;
@@ -468,6 +622,54 @@ pub fn hit(
                 )));
             }
         }
+        Section::Addons => {
+            if settings_page::switch_hit(row_rect(CONTENT_Y), at) {
+                return Some(Control::Setting(IslandControl::AddonSholat(
+                    !settings.addon_on("sholat"),
+                )));
+            }
+            if settings_page::switch_hit(row_rect(CONTENT_Y + ROW_H), at) {
+                return Some(Control::Setting(IslandControl::AddonMarkets(
+                    !settings.addon_on("markets"),
+                )));
+            }
+        }
+        Section::Prayer => {
+            let mut y = CONTENT_Y;
+            if let Some(i) =
+                settings_page::segment_at(picker_rect(row_rect(y)), PRAYER_FOLLOWS.len(), at)
+            {
+                return Some(Control::Setting(IslandControl::PrayerFollow(
+                    prayer::follow_at(i),
+                )));
+            }
+            y += ROW_H;
+            if let Some(i) =
+                settings_page::segment_at(picker_rect(row_rect(y)), PRAYER_SOUNDS.len(), at)
+            {
+                return Some(Control::Setting(IslandControl::PrayerSound(
+                    prayer::sound_at(i),
+                )));
+            }
+            y += ROW_H;
+            if settings_page::switch_hit(row_rect(y), at) {
+                return Some(Control::Setting(IslandControl::PrayerPause(
+                    !settings.prayer.pause_music,
+                )));
+            }
+            y += ROW_H;
+            let (minus, _, plus) = stepper_rects(row_rect(y));
+            if minus.contains(at) {
+                return Some(Control::Setting(IslandControl::PrayerCountdown(-1)));
+            }
+            if plus.contains(at) {
+                return Some(Control::Setting(IslandControl::PrayerCountdown(1)));
+            }
+            y += ROW_H;
+            if action_rect(row_rect(y)).contains(at) {
+                return Some(Control::Setting(IslandControl::ReadQuran));
+            }
+        }
         Section::Focus => {
             let mut y = CONTENT_Y;
             for (minus, plus) in [
@@ -495,6 +697,10 @@ pub fn hit(
                 return Some(Control::Setting(IslandControl::AutoFocus(
                     !settings.pomodoro.auto_start_focus,
                 )));
+            }
+            y += ROW_H;
+            if settings_page::switch_hit(row_rect(y), at) {
+                return Some(Control::Setting(IslandControl::Sounds(!settings.sounds)));
             }
         }
         Section::Popups => {
@@ -534,18 +740,42 @@ mod tests {
 
     /// The window without a fan helper, for the sections that do not need one.
     fn hit(settings: &Settings, section: Section, at: Point) -> Option<Control> {
-        super::hit(settings, section, at, None)
+        super::hit(settings, section, at, None, false)
     }
 
     #[test]
     fn the_nav_rows_pick_their_sections() {
         let settings = Settings::default();
-        for (i, item) in Section::ALL.iter().enumerate() {
+        for (i, item) in Section::ALL
+            .iter()
+            .filter(|item| item.shown(false))
+            .enumerate()
+        {
             assert_eq!(
                 hit(&settings, Section::Appearance, nav_rect(i).center()),
                 Some(Control::Section(*item))
             );
         }
+        assert!(!Section::Prayer.shown(false));
+        let all: Vec<Section> = Section::ALL
+            .iter()
+            .copied()
+            .filter(|item| item.shown(true))
+            .collect();
+        let i = all
+            .iter()
+            .position(|item| *item == Section::Prayer)
+            .unwrap();
+        assert_eq!(
+            super::hit(
+                &settings,
+                Section::Appearance,
+                nav_rect(i).center(),
+                None,
+                true
+            ),
+            Some(Control::Section(Section::Prayer))
+        );
     }
 
     #[test]
@@ -625,7 +855,7 @@ mod tests {
         for (i, preset) in fan::PRESETS.iter().enumerate() {
             let seg = settings_page::segment(segments, fan::PRESETS.len(), i);
             assert_eq!(
-                super::hit(&settings, Section::Fan, seg.center(), Some(&state)),
+                super::hit(&settings, Section::Fan, seg.center(), Some(&state), false),
                 Some(Control::Fan(preset))
             );
         }
@@ -635,8 +865,71 @@ mod tests {
         };
         let seg = settings_page::segment(segments, fan::PRESETS.len(), 2);
         assert_eq!(
-            super::hit(&settings, Section::Fan, seg.center(), Some(&off)),
+            super::hit(&settings, Section::Fan, seg.center(), Some(&off), false),
             None
+        );
+    }
+
+    #[test]
+    fn the_prayer_and_addon_rows_hit_their_controls() {
+        let mut settings = Settings::default();
+        let switch = settings_page::switch_rect(row_rect(CONTENT_Y));
+        assert_eq!(
+            hit(&settings, Section::Addons, switch.center()),
+            Some(Control::Setting(IslandControl::AddonSholat(true)))
+        );
+        let markets = settings_page::switch_rect(row_rect(CONTENT_Y + ROW_H));
+        assert_eq!(
+            hit(&settings, Section::Addons, markets.center()),
+            Some(Control::Setting(IslandControl::AddonMarkets(true)))
+        );
+        settings.set_addon("sholat", true);
+        let follow = picker_rect(row_rect(CONTENT_Y));
+        assert_eq!(
+            super::hit(
+                &settings,
+                Section::Prayer,
+                settings_page::segment(follow, PRAYER_FOLLOWS.len(), 1).center(),
+                None,
+                true
+            ),
+            Some(Control::Setting(IslandControl::PrayerFollow(
+                prayer::follow_at(1)
+            )))
+        );
+        let sound = picker_rect(row_rect(CONTENT_Y + ROW_H));
+        assert_eq!(
+            super::hit(
+                &settings,
+                Section::Prayer,
+                settings_page::segment(sound, PRAYER_SOUNDS.len(), 0).center(),
+                None,
+                true
+            ),
+            Some(Control::Setting(IslandControl::PrayerSound(
+                prayer::sound_at(0)
+            )))
+        );
+        let pause = settings_page::switch_rect(row_rect(CONTENT_Y + 2.0 * ROW_H));
+        assert_eq!(
+            super::hit(&settings, Section::Prayer, pause.center(), None, true),
+            Some(Control::Setting(IslandControl::PrayerPause(
+                !settings.prayer.pause_music
+            )))
+        );
+        let (minus, _, plus) = stepper_rects(row_rect(CONTENT_Y + 3.0 * ROW_H));
+        assert_eq!(
+            super::hit(&settings, Section::Prayer, minus.center(), None, true),
+            Some(Control::Setting(IslandControl::PrayerCountdown(-1)))
+        );
+        assert_eq!(
+            super::hit(&settings, Section::Prayer, plus.center(), None, true),
+            Some(Control::Setting(IslandControl::PrayerCountdown(1)))
+        );
+        let read = action_rect(row_rect(CONTENT_Y + 4.0 * ROW_H));
+        assert_eq!(
+            super::hit(&settings, Section::Prayer, read.center(), None, true),
+            Some(Control::Setting(IslandControl::ReadQuran))
         );
     }
 

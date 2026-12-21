@@ -14,7 +14,7 @@ use notch_core::geom::{palette, Color, Point, Rect};
 use crate::canvas::{Align, Canvas, TextStyle, Weight};
 use crate::icons::{self, Icon};
 use crate::pages::content_rect;
-use crate::settings::{IdleStyle, Settings};
+use crate::settings::{IdleStyle, PrayerFollow, PrayerSound, Settings};
 use crate::themes::Theme;
 
 /// The reference's page is 254 DIP tall (`pages/settings.rs:36-52`).
@@ -59,6 +59,14 @@ pub enum Control {
     LyricsRomanize(bool),
     /// Hide the island while a fullscreen window is focused.
     ToggleHideFullscreen,
+    /// Prayer times: picker, switches, countdown step and add-on.
+    PrayerFollow(PrayerFollow),
+    PrayerSound(PrayerSound),
+    PrayerPause(bool),
+    PrayerCountdown(i32),
+    AddonSholat(bool),
+    AddonMarkets(bool),
+    ReadQuran,
     /// Focus timer: step a length (minutes) or flip an auto-start switch.
     FocusMin(i32),
     ShortBreak(i32),
@@ -66,6 +74,7 @@ pub enum Control {
     LongEvery(i32),
     AutoBreaks(bool),
     AutoFocus(bool),
+    Sounds(bool),
     HudVolume(bool),
     HudPower(bool),
     HudBluetooth(bool),
@@ -91,6 +100,20 @@ pub fn apply(settings: &mut Settings, control: Control) {
         Control::ToggleHideFullscreen => {
             settings.hide_in_fullscreen = !settings.hide_in_fullscreen;
         }
+        Control::PrayerFollow(follow) => settings.prayer.follow = follow,
+        Control::PrayerSound(sound) => settings.prayer.sound = sound,
+        Control::PrayerPause(on) => settings.prayer.pause_music = on,
+        Control::PrayerCountdown(d) => {
+            let v = settings.prayer.remind_before_min;
+            let by = if (d < 0 && v <= 5) || (d > 0 && v < 5) {
+                1
+            } else {
+                5
+            };
+            settings.prayer.remind_before_min = (v as i64 + i64::from(d) * by).clamp(0, 60) as u32;
+        }
+        Control::AddonSholat(on) => settings.set_addon("sholat", on),
+        Control::AddonMarkets(on) => settings.set_addon("markets", on),
         Control::FocusMin(d) => {
             settings.pomodoro.focus_min =
                 (settings.pomodoro.focus_min as i32 + d).clamp(1, 180) as u32;
@@ -109,13 +132,15 @@ pub fn apply(settings: &mut Settings, control: Control) {
         }
         Control::AutoBreaks(on) => settings.pomodoro.auto_start_breaks = on,
         Control::AutoFocus(on) => settings.pomodoro.auto_start_focus = on,
+        Control::Sounds(on) => settings.sounds = on,
         Control::HudVolume(on) => settings.hud_volume = on,
         Control::HudPower(on) => settings.hud_power = on,
         Control::HudBluetooth(on) => settings.hud_bluetooth = on,
         Control::AppleConnect
         | Control::AppleDisconnect
         | Control::OpenAdvanced
-        | Control::Back => {}
+        | Control::Back
+        | Control::ReadQuran => {}
     }
 }
 
@@ -719,6 +744,37 @@ mod tests {
             hit_advanced(body, off_plus.center()),
             Some(Control::LyricsOffset(100))
         );
+    }
+
+    #[test]
+    fn prayer_controls_apply_and_clamp() {
+        let mut s = Settings::default();
+        apply(&mut s, Control::PrayerFollow(PrayerFollow::Muhammadiyah));
+        apply(&mut s, Control::PrayerSound(PrayerSound::Silent));
+        apply(&mut s, Control::PrayerPause(false));
+        assert_eq!(s.prayer.follow, PrayerFollow::Muhammadiyah);
+        assert_eq!(s.prayer.sound, PrayerSound::Silent);
+        assert!(!s.prayer.pause_music);
+        apply(&mut s, Control::PrayerCountdown(-1));
+        assert_eq!(s.prayer.remind_before_min, 5);
+        apply(&mut s, Control::PrayerCountdown(-1));
+        assert_eq!(s.prayer.remind_before_min, 4);
+        apply(&mut s, Control::PrayerCountdown(-1));
+        assert_eq!(s.prayer.remind_before_min, 3);
+        for _ in 0..5 {
+            apply(&mut s, Control::PrayerCountdown(-1));
+        }
+        assert_eq!(s.prayer.remind_before_min, 0);
+        apply(&mut s, Control::PrayerCountdown(1));
+        assert_eq!(s.prayer.remind_before_min, 1);
+        for _ in 0..20 {
+            apply(&mut s, Control::PrayerCountdown(1));
+        }
+        assert_eq!(s.prayer.remind_before_min, 60);
+        apply(&mut s, Control::AddonSholat(true));
+        assert!(s.addon_on("sholat"));
+        apply(&mut s, Control::AddonSholat(false));
+        assert!(!s.addon_on("sholat"));
     }
 
     #[test]

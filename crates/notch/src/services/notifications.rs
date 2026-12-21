@@ -350,6 +350,55 @@ fn name_owned() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+fn fallback_name(comm: &str) -> bool {
+    matches!(
+        comm.trim(),
+        "dunst" | "swaync" | "mako" | "notify-osd" | "xfce4-notifyd"
+    )
+}
+
+fn fallback_owner_pid() -> Option<u32> {
+    let out = std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply=literal",
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.GetNameOwner",
+            "string:org.freedesktop.Notifications",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let owner = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !owner.starts_with(':') {
+        return None;
+    }
+    let out = std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply=literal",
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.GetConnectionUnixProcessID",
+            &format!("string:{owner}"),
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pid: u32 = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .last()?
+        .parse()
+        .ok()?;
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    fallback_name(&comm).then_some(pid)
+}
+
 /// How the attempt to be the session's notification server ended.
 pub enum Started {
     /// The island holds the name and shows what apps send.
@@ -364,7 +413,26 @@ pub enum Started {
 /// Try to become the session's notification server.
 pub fn start() -> Started {
     if name_owned() {
-        return Started::Taken;
+        let Some(pid) = fallback_owner_pid() else {
+            return Started::Taken;
+        };
+        eprintln!(
+            "notifications: stopping fallback daemon {pid} to take org.freedesktop.Notifications"
+        );
+        let _ = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status();
+        let mut freed = false;
+        for _ in 0..40 {
+            if !name_owned() {
+                freed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !freed {
+            return Started::Taken;
+        }
     }
     let Ok(connection) = Connection::session() else {
         return Started::NoBus;
@@ -389,6 +457,16 @@ pub fn start() -> Started {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_daemons_are_reclaimed() {
+        assert!(fallback_name("dunst\n"));
+        assert!(fallback_name("swaync"));
+        assert!(fallback_name("mako"));
+        assert!(!fallback_name("gnome-shell"));
+        assert!(!fallback_name("plasma"));
+        assert!(!fallback_name(""));
+    }
 
     #[test]
     fn a_message_becomes_one_limited_line() {

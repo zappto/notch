@@ -39,27 +39,26 @@ pub struct Tunings {
 /// read as a snap. Softer and almost critically damped: the island glides
 /// over ~0.35 s instead of snapping in 0.2 (no overshoot to wobble).
 pub const HANGING: Tunings = Tunings {
-    grow_w: (420.0, 30.0),
-    grow_h: (300.0, 26.0),
-    shrink_w: (330.0, 33.0),
-    shrink_h: (420.0, 38.0),
-    radius_grow: (420.0, 41.0),
-    radius_shrink: (420.0, 41.0),
-    content: (700.0, 52.9),
-    top: (300.0, 34.6),
+    grow_w: (246.74, 23.25),
+    grow_h: (246.74, 23.25),
+    shrink_w: (341.50, 29.57),
+    shrink_h: (341.50, 29.57),
+    radius_grow: (322.27, 35.90),
+    radius_shrink: (322.27, 35.90),
+    content: (15791.4, 251.33),
+    top: (322.27, 35.90),
 };
 
-/// Floating below the edge: the same soft, near-critical settle as the
-/// hanging theme.
+/// Floating below the edge: the same MacBook-measured open/close springs.
 pub const FLOATING: Tunings = Tunings {
-    grow_w: (500.0, 32.5),
-    grow_h: (250.0, 23.0),
-    shrink_w: (400.0, 36.0),
-    shrink_h: (560.0, 43.0),
-    radius_grow: (1200.0, 69.3),
-    radius_shrink: (150.0, 24.5),
-    content: (700.0, 52.9),
-    top: (300.0, 34.6),
+    grow_w: (246.74, 23.25),
+    grow_h: (246.74, 23.25),
+    shrink_w: (341.50, 29.57),
+    shrink_h: (341.50, 29.57),
+    radius_grow: (322.27, 35.90),
+    radius_shrink: (322.27, 35.90),
+    content: (15791.4, 251.33),
+    top: (322.27, 35.90),
 };
 
 fn floor(s: &Spring, to: f32, was: Option<f32>) -> Option<f32> {
@@ -350,6 +349,22 @@ mod tests {
                 }
                 assert!((m.geom().r - to.r).abs() < 0.001);
             }
+        }
+    }
+
+    #[test]
+    fn tunings_match_the_measured_mac_island() {
+        let response = |k: f32| 2.0 * std::f32::consts::PI / k.sqrt();
+        let zeta = |(k, c): (f32, f32)| c / (2.0 * k.sqrt());
+        for t in [&HANGING, &FLOATING] {
+            assert!((response(t.grow_w.0) - 0.40).abs() < 0.005);
+            assert!((zeta(t.grow_w) - 0.74).abs() < 0.01);
+            assert_eq!(t.grow_h, t.grow_w);
+            assert!((response(t.shrink_w.0) - 0.34).abs() < 0.005);
+            assert!((zeta(t.shrink_w) - 0.80).abs() < 0.01);
+            assert_eq!(t.shrink_h, t.shrink_w);
+            assert!((response(t.content.0) - 0.05).abs() < 0.005);
+            assert!((zeta(t.content) - 1.0).abs() < 0.01);
         }
     }
 

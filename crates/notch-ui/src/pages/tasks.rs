@@ -37,7 +37,7 @@ const UNDO_W: f32 = 66.0;
 const PASTE_W: f32 = 54.0;
 const PASTE_H: f32 = 22.0;
 pub const GLIDE_RATE: f32 = 16.0;
-pub const APPEAR_S: f64 = 0.24;
+pub const APPEAR_S: f64 = 0.32;
 pub const POP_S: f64 = 0.32;
 
 /// What the page draws.
@@ -61,9 +61,19 @@ pub struct View<'a> {
     pub now: f64,
 }
 
-fn ease_out_cubic(t: f32) -> f32 {
-    let u = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - u * u * u
+pub fn spring_curve(elapsed: f32, response: f32, damping: f32) -> f32 {
+    let t = elapsed.max(0.0);
+    let omega = 2.0 * std::f32::consts::PI / response.max(0.01);
+    if damping < 0.999 {
+        let z = damping.max(0.01);
+        let wd = omega * (1.0 - z * z).max(0.0).sqrt();
+        let e = (-z * omega * t).exp();
+        1.0 - e * ((wd * t).cos() + (z * omega / wd) * (wd * t).sin())
+    } else {
+        let z = damping.max(1.0);
+        let e = (-z * omega * t).exp();
+        1.0 - e * (1.0 + z * omega * t)
+    }
 }
 
 pub fn caret_visible(now: f64) -> bool {
@@ -234,7 +244,8 @@ pub fn draw(c: &mut impl Canvas, body: Rect, view: &View<'_>) {
         (l.paste.x - 8.0 - l.input.x - TEXT_X).max(0.0),
         l.input.h,
     );
-    let style = TextStyle::body().color(if view.field.is_empty() {
+    let blank = view.field.is_empty() && !view.field.is_composing();
+    let style = TextStyle::body().color(if blank {
         if view.hover_input || view.focus {
             palette::TEXT_DIM
         } else {
@@ -243,7 +254,7 @@ pub fn draw(c: &mut impl Canvas, body: Rect, view: &View<'_>) {
     } else {
         palette::TEXT
     });
-    if view.field.is_empty() {
+    if blank {
         let placeholder = if full {
             "Task list is full"
         } else {
@@ -268,14 +279,28 @@ pub fn draw(c: &mut impl Canvas, body: Rect, view: &View<'_>) {
             &style,
         );
     } else if view.focus {
-        let (visible, caret) = input_window(
+        let (text, cursor) = view.field.composed();
+        let (visible, caret, preedit) = input_window(
             c,
-            view.field.text(),
-            view.field.cursor(),
+            &text,
+            cursor,
+            view.field.preedit_range(),
             &style,
             text_rect.w,
         );
         c.text(&visible, text_rect, &style);
+        if let Some((from, to)) = preedit {
+            c.fill_rrect(
+                Rect::new(
+                    text_rect.x + from,
+                    text_rect.y + text_rect.h - 8.0,
+                    (to - from).max(1.0),
+                    1.5,
+                ),
+                0.75,
+                palette::TEXT_DIM,
+            );
+        }
         if caret_visible(view.now) {
             let x = (text_rect.x + caret).min(text_rect.right() - 1.0);
             c.fill_rrect(
@@ -307,21 +332,31 @@ pub fn draw(c: &mut impl Canvas, body: Rect, view: &View<'_>) {
             if row.bottom() <= l.view.y || row.y >= l.view.bottom() {
                 continue;
             }
-            let appear = view
+            let appear_elapsed = view
                 .appeared
                 .and_then(|map| map.get(&task.id))
-                .map_or(1.0, |t0| {
-                    ((view.now - *t0) / APPEAR_S).clamp(0.0, 1.0) as f32
-                });
+                .map(|t0| view.now - *t0);
+            let appear = appear_elapsed.map_or(1.0, |e| (e / APPEAR_S).clamp(0.0, 1.0) as f32);
+            let appear_k = match appear_elapsed {
+                Some(e) if appear < 1.0 => spring_curve(e as f32, 0.24, 0.82).min(1.0),
+                _ => 1.0,
+            };
             let mut shown = *row;
             if appear < 1.0 {
-                shown.y += 6.0 * (1.0 - ease_out_cubic(appear));
+                shown.y += 6.0 * (1.0 - appear_k);
             }
             let pop = view.toggled.and_then(|(id, t0)| {
-                (id == task.id).then(|| ((view.now - t0) / POP_S).clamp(0.0, 1.0) as f32)
+                (id == task.id).then(|| {
+                    let elapsed = (view.now - t0) as f32;
+                    if view.now - t0 >= POP_S {
+                        1.0
+                    } else {
+                        spring_curve(elapsed, 0.24, 0.62)
+                    }
+                })
             });
             if appear < 1.0 {
-                c.with_alpha(appear, |c| {
+                c.with_alpha(appear_k, |c| {
                     draw_row(
                         c,
                         shown,
@@ -453,7 +488,7 @@ fn draw_row(
         Rect::new(row.x + TEXT_X, row.y, text_w, row.h),
         &style,
     );
-    let sweep = pop.map(ease_out_cubic).unwrap_or(1.0);
+    let sweep = pop.unwrap_or(1.0).clamp(0.0, 1.0);
     if done && text_w > 0.0 && sweep > 0.0 {
         let w = c.measure(text, &style, text_w).0.min(text_w);
         let y = row.center().y + 1.0;
@@ -490,9 +525,10 @@ fn input_window(
     c: &mut impl Canvas,
     text: &str,
     cursor: usize,
+    preedit: Option<(usize, usize)>,
     style: &TextStyle,
     w: f32,
-) -> (String, f32) {
+) -> (String, f32, Option<(f32, f32)>) {
     let chars: Vec<char> = text.chars().collect();
     let cursor = cursor.min(chars.len());
     let room = (w - 6.0).max(0.0);
@@ -510,7 +546,19 @@ fn input_window(
     let visible: String = chars[lo..].iter().collect();
     let prefix: String = chars[lo..cursor].iter().collect();
     let caret = c.measure(&prefix, style, f32::INFINITY).0;
-    (visible, caret)
+    let underline = preedit.and_then(|(from, to)| {
+        let from = from.saturating_sub(lo).min(visible.chars().count());
+        let to = to.saturating_sub(lo).min(visible.chars().count());
+        if to <= from {
+            return None;
+        }
+        let a: String = visible.chars().take(from).collect();
+        let b: String = visible.chars().take(to).collect();
+        let x0 = c.measure(&a, style, f32::INFINITY).0;
+        let x1 = c.measure(&b, style, f32::INFINITY).0;
+        Some((x0, x1))
+    });
+    (visible, caret, underline)
 }
 
 fn draw_empty(c: &mut impl Canvas, view: Rect) {
@@ -570,6 +618,26 @@ mod tests {
             toggled: None,
             now: 0.0,
         }
+    }
+
+    #[test]
+    fn spring_curve_is_a_damped_spring() {
+        assert_eq!(spring_curve(0.0, 0.38, 0.8), 0.0);
+        let mid = spring_curve(0.15, 0.38, 0.8);
+        assert!(mid > 0.0 && mid < 1.05, "{mid}");
+        let mut peak: f32 = 0.0;
+        for i in 0..120 {
+            let v = spring_curve(i as f32 / 60.0, 0.38, 0.8);
+            peak = peak.max(v);
+            if i > 100 {
+                assert!((v - 1.0).abs() < 0.02, "{v}");
+            }
+        }
+        assert!(peak > 1.0 && peak < 1.05, "small overshoot: {peak}");
+        let crit = (0..120)
+            .map(|i| spring_curve(i as f32 / 60.0, 0.35, 1.0))
+            .fold(0.0f32, f32::max);
+        assert!(crit <= 1.0 + 1e-4, "critical does not overshoot: {crit}");
     }
 
     #[test]

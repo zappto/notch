@@ -44,12 +44,15 @@ everything; the user never sees an "install playerctl" message.
 
 ## Autostart (niri)
 
-`packaging/notch-autostart.kdl` has the line to add to niri's
-`spawn-at-startup` config, and **remove/comment the dunst line** there: notch
-asks for `org.freedesktop.Notifications` with `DoNotQueue` and never replaces
-another daemon, so with dunst starting first the island stays out of the way.
-The line assumes `notch` is on `PATH` (package install); a checkout can point
-at the release binary instead.
+`packaging/notch.service` is a systemd user unit (`Restart=on-failure`,
+`RestartSec=0.1`, `TimeoutStopSec=0.5`, `PartOf=niri.service`) that restarts notch after a crash or if the compositor
+closes its layer surface; a Quit from the tray still exits cleanly and stays
+closed. Install it to `~/.config/systemd/user/`, `systemctl --user enable
+notch.service`, or put the line from `packaging/notch-autostart.kdl` in niri's
+`spawn-at-startup` config (`systemctl --user start notch.service`) instead of
+spawning `notch` directly. **Remove/comment the dunst line** in niri's config:
+notch prefers `org.freedesktop.Notifications` with `DoNotQueue`, and if the
+fallback `dunst` grabbed the name during a restart it takes it back.
 
 ## Downloads (yt-dlp)
 

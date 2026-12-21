@@ -16,7 +16,7 @@ use notch_core::geom::{Color, Rect};
 
 /// The see-through tint when there is no screen copy (a bright window behind
 /// keeps white ink readable).
-pub const GROUND: Color = Color::rgba(0, 0, 0, 132);
+pub const GROUND: Color = Color::rgba(0, 0, 0, 209);
 /// Resting glass sits on a bright strip of screen: extra smoke, gone by the
 /// time the island has opened (`mac/glass.rs` `SMALL_SMOKE`).
 pub const SMOKE: Color = Color::rgba(0, 0, 0, 71);
@@ -332,6 +332,19 @@ pub fn draw_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoked_glass_is_opaque_enough_without_a_copy() {
+        let rest = 1.0 - (1.0 - f32::from(GROUND.a) / 255.0) * (1.0 - f32::from(SMOKE.a) / 255.0);
+        assert!(
+            rest >= 0.85,
+            "resting glass hides the bar behind it: {rest}"
+        );
+        assert!(
+            f32::from(GROUND.a) / 255.0 >= 0.80,
+            "the open pane stays readable"
+        );
+    }
 
     #[test]
     fn small_glass_smokes_and_the_card_does_not() {

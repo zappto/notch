@@ -13,14 +13,10 @@
 
 use std::process::Command;
 
-/// Whether the focused window covers its whole output.
-pub fn focused_fullscreen() -> bool {
-    let Some(window) = command(&["--json", "focused-window"]) else {
-        return false;
-    };
-    let Some(output) = command(&["--json", "focused-output"]) else {
-        return false;
-    };
+/// The name of the focused output while its focused window covers it.
+pub fn focused_fullscreen_output() -> Option<String> {
+    let window = command(&["--json", "focused-window"])?;
+    let output = command(&["--json", "focused-output"])?;
     from_json(&window, &output)
 }
 
@@ -32,22 +28,26 @@ fn command(args: &[&str]) -> Option<String> {
 }
 
 /// The pure part: the focused window's `window_size` equals its output's
-/// `logical` size (both in logical pixels).
-pub fn from_json(window: &str, output: &str) -> bool {
+/// `logical` size (both in logical pixels), and the output has a name.
+pub fn from_json(window: &str, output: &str) -> Option<String> {
     let layout = object_after(window, "layout").unwrap_or(window);
-    let Some((w, h)) = pair_after(layout, "window_size") else {
-        return false;
-    };
-    let Some(logical) = object_after(output, "logical") else {
-        return false;
-    };
-    let (Some(ow), Some(oh)) = (
-        number_after(logical, "width"),
-        number_after(logical, "height"),
-    ) else {
-        return false;
-    };
-    w > 0.0 && h > 0.0 && (w - ow).abs() <= 0.5 && (h - oh).abs() <= 0.5
+    let (w, h) = pair_after(layout, "window_size")?;
+    let logical = object_after(output, "logical")?;
+    let ow = number_after(logical, "width")?;
+    let oh = number_after(logical, "height")?;
+    if !(w > 0.0 && h > 0.0 && (w - ow).abs() <= 0.5 && (h - oh).abs() <= 0.5) {
+        return None;
+    }
+    string_after(output, "name")
+}
+
+fn string_after(body: &str, key: &str) -> Option<String> {
+    let pattern = format!("\"{key}\":");
+    let at = body.find(&pattern)? + pattern.len();
+    let rest = body[at..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
 }
 
 /// The text of the flat object under `"key":{…}` (niri's `layout` and
@@ -94,19 +94,25 @@ mod tests {
     const OUTPUT: &str = r#"{"name":"eDP-1","modes":[{"width":1920,"height":1080}],"current_mode":1,"logical":{"x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":"Normal"}}"#;
 
     #[test]
-    fn a_window_at_the_outputs_size_is_fullscreen() {
-        assert!(from_json(WINDOW, OUTPUT));
+    fn a_window_at_the_outputs_size_reports_its_output() {
+        assert_eq!(from_json(WINDOW, OUTPUT), Some("eDP-1".into()));
     }
 
     #[test]
-    fn a_tiled_window_is_not() {
-        assert!(!from_json(TILED, OUTPUT));
+    fn a_tiled_window_is_not_fullscreen() {
+        assert_eq!(from_json(TILED, OUTPUT), None);
     }
 
     #[test]
     fn unreadable_json_is_not_fullscreen() {
-        assert!(!from_json("", OUTPUT));
-        assert!(!from_json(WINDOW, "{}"));
-        assert!(!from_json(r#"{"layout":{}}"#, OUTPUT));
+        assert_eq!(from_json("", OUTPUT), None);
+        assert_eq!(from_json(WINDOW, "{}"), None);
+        assert_eq!(from_json(r#"{"layout":{}}"#, OUTPUT), None);
+    }
+
+    #[test]
+    fn an_output_without_a_name_cannot_be_matched() {
+        let output = r#"{"logical":{"x":0,"y":0,"width":1920,"height":1080}}"#;
+        assert_eq!(from_json(WINDOW, output), None);
     }
 }

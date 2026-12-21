@@ -12,12 +12,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addons;
 pub mod data;
 pub mod datetime;
 pub mod geom;
+pub mod hijri;
 pub mod lrc;
+pub mod markets;
 pub mod model;
 pub mod pomodoro;
+pub mod prayer;
 pub mod romanize;
 pub mod spring;
 pub mod text;

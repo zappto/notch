@@ -82,6 +82,13 @@ impl Local {
     }
 }
 
+/// The machine's current UTC offset in whole minutes (for timezone
+/// suggestions; `None` when `/etc/localtime` cannot be read).
+pub fn local_offset_minutes() -> Option<i32> {
+    let unix = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some((local_offset_seconds(unix)? / 60) as i32)
+}
+
 /// "25:00": whole seconds to the ceil, minutes with at least two digits.
 pub fn fmt_countdown(secs: f64) -> String {
     let s = secs.max(0.0).ceil() as u64;
@@ -230,6 +237,51 @@ fn offset_from_tzif(data: &[u8], unix: i64) -> Option<i64> {
         }
     }
     utoff(0)
+}
+
+/// The UTC offset in minutes at `from`, and every later transition that
+/// changes it, from a TZif file: `(utc second, offset minutes)`.
+pub fn tzif_changes(data: &[u8], from: i64) -> Option<(i32, Vec<(i64, i32)>)> {
+    let first = (offset_from_tzif(data, from)? / 60) as i32;
+    let (counts, version) = header(data, 0)?;
+    let (mut at, mut counts, mut time_size) = (44usize, counts, 4usize);
+    if version >= b'2' {
+        at += counts.block_len(4);
+        let (wide, _) = header(data, at)?;
+        at += 44;
+        counts = wide;
+        time_size = 8;
+    }
+    if counts.typecnt == 0 {
+        return None;
+    }
+    let read_time = |i: usize| -> Option<i64> {
+        let p = at + i * time_size;
+        match time_size {
+            4 => Some(be_u32(data, p)? as i32 as i64),
+            _ => Some(i64::from_be_bytes(data.get(p..p + 8)?.try_into().ok()?)),
+        }
+    };
+    let types_at = at + counts.timecnt * time_size + counts.timecnt;
+    let utoff = |index: u8| -> Option<i32> {
+        let p = types_at + (index as usize) * 6;
+        Some((be_u32(data, p)? as i32) / 60)
+    };
+    let mut out = Vec::new();
+    let mut last = first;
+    for i in 0..counts.timecnt {
+        let when = read_time(i)?;
+        if when <= from {
+            continue;
+        }
+        let index = *data.get(at + counts.timecnt * time_size + i)?;
+        let off = utoff(index)?;
+        if off != last {
+            out.push((when, off));
+            last = off;
+        }
+    }
+    Some((first, out))
 }
 
 #[cfg(test)]

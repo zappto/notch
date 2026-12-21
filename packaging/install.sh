@@ -82,12 +82,18 @@ install_current() {
     run install -Dm755 "$bin" "$HOME/.local/bin/notch"
     run install -Dm644 "$root/packaging/notch.desktop" \
         "$HOME/.config/autostart/notch.desktop"
+    run install -Dm644 "$root/packaging/notch.service" \
+        "$HOME/.config/systemd/user/notch.service"
     run install -Dm644 "$root/packaging/notch.svg" \
         "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/notch.svg"
     if command -v gtk-update-icon-cache >/dev/null; then
         run gtk-update-icon-cache -q -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" || true
     fi
-    say "notch -> ~/.local/bin/notch (autostart + icon installed)"
+    if command -v systemctl >/dev/null; then
+        run systemctl --user daemon-reload
+        run systemctl --user enable notch.service || true
+    fi
+    say "notch -> ~/.local/bin/notch (systemd user service + autostart + icon installed)"
 }
 
 if command -v pacman >/dev/null; then

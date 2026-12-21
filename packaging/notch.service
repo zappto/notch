@@ -1,0 +1,14 @@
+[Unit]
+Description=Notch island
+PartOf=niri.service
+After=niri.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/notch
+Restart=on-failure
+RestartSec=0.1
+TimeoutStopSec=0.5
+
+[Install]
+WantedBy=niri.service

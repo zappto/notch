@@ -31,6 +31,10 @@ pub enum PageKind {
     Focus,
     /// A quick to-do list.
     Tasks,
+    /// Prayer times and the adzan, from the `sholat` add-on.
+    Prayer,
+    /// Stocks, currency rates and crypto from Yahoo Finance.
+    Markets,
     /// Behind the header's gear: theme, idle look, switches, version, the
     /// way to the advanced page.
     Settings,
@@ -44,6 +48,8 @@ impl PageKind {
         PageKind::Media,
         PageKind::Tasks,
         PageKind::Focus,
+        PageKind::Prayer,
+        PageKind::Markets,
         PageKind::System,
         PageKind::Tray,
         PageKind::Downloads,
@@ -55,6 +61,8 @@ impl PageKind {
             PageKind::System => "System",
             PageKind::Media => "Music",
             PageKind::Focus => "Focus",
+            PageKind::Prayer => "Prayer",
+            PageKind::Markets => "Markets",
             PageKind::Tasks => "Tasks",
             PageKind::Tray => "Tray",
             PageKind::Downloads => "Downloads",
@@ -67,6 +75,8 @@ impl PageKind {
         match self {
             PageKind::Media => crate::icons::Icon::Music,
             PageKind::Focus => crate::icons::Icon::Timer,
+            PageKind::Prayer => crate::icons::Icon::Moon,
+            PageKind::Markets => crate::icons::Icon::Chart,
             PageKind::Tasks => crate::icons::Icon::ListChecks,
             PageKind::Tray => crate::icons::Icon::Grid,
             PageKind::Downloads => crate::icons::Icon::Download,
@@ -84,6 +94,10 @@ pub const fn content_height(page: PageKind) -> f32 {
         PageKind::Media => media::H,
         // The ring, its controls and today's sessions.
         PageKind::Focus => focus::H,
+        // The next prayer, today's arc and the controls.
+        PageKind::Prayer => prayer::H,
+        // Category strip, list and detail chart.
+        PageKind::Markets => markets::H,
         // The input row, four task rows and the footer.
         PageKind::Tasks => tasks::H,
         // The tray list (five rows) and one menu level with Back.
@@ -125,7 +139,9 @@ pub fn content_rect(body: Rect) -> Rect {
 pub mod downloads;
 pub mod focus;
 pub mod header;
+pub mod markets;
 pub mod media;
+pub mod prayer;
 pub mod settings;
 pub mod system;
 pub mod tasks;

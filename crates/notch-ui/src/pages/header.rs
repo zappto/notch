@@ -57,12 +57,44 @@ pub fn layout(
     clock: Option<&Local>,
     use_24h: bool,
 ) -> Layout {
+    layout_with_prayer(c, header, active, clock, use_24h, true)
+}
+
+/// The header with the Prayer tab hidden while the add-on is off.
+pub fn layout_with_prayer(
+    c: &mut impl Canvas,
+    header: Rect,
+    active: Option<PageKind>,
+    clock: Option<&Local>,
+    use_24h: bool,
+    show_prayer: bool,
+) -> Layout {
+    layout_with_addons(c, header, active, clock, use_24h, show_prayer, true)
+}
+
+/// The header with add-on tabs hidden while their add-on is off.
+pub fn layout_with_addons(
+    c: &mut impl Canvas,
+    header: Rect,
+    active: Option<PageKind>,
+    clock: Option<&Local>,
+    use_24h: bool,
+    show_prayer: bool,
+    show_markets: bool,
+) -> Layout {
     let style = TextStyle::body()
         .weight(Weight::Semibold)
         .color(palette::TEXT);
     let mut tabs = [Rect::new(0.0, 0.0, 0.0, 0.0); PageKind::ALL.len()];
     let mut x = header.x;
+    let mut tabs_end = header.x;
     for (slot, page) in tabs.iter_mut().zip(PageKind::ALL) {
+        if (*page == PageKind::Prayer && !show_prayer)
+            || (*page == PageKind::Markets && !show_markets)
+        {
+            *slot = Rect::new(x, header.center().y - TAB_H / 2.0, 0.0, TAB_H);
+            continue;
+        }
         let on = active == Some(*page);
         let w = if on {
             TAB_LABEL_X + c.measure(page.title(), &style, 400.0).0 + TAB_LABEL_END
@@ -71,8 +103,8 @@ pub fn layout(
         };
         *slot = Rect::new(x, header.center().y - TAB_H / 2.0, w, TAB_H);
         x += w + TAB_GAP;
+        tabs_end = slot.right();
     }
-    let tabs_end = tabs.last().map_or(header.x, |r| r.right());
 
     let right = header.right() - RIGHT_INSET;
     let time = clock.map(|clock| clock.clock(use_24h));
@@ -125,9 +157,16 @@ pub fn draw(
     clock: Option<&Local>,
     use_24h: bool,
     settings_open: bool,
+    highlight: Option<Rect>,
 ) {
+    if let Some(r) = highlight {
+        c.fill_rrect(r, r.h / 2.0, Color::rgba(255, 255, 255, 36));
+    }
     for (tab, page) in layout.tabs.iter().zip(PageKind::ALL) {
-        draw_tab(c, *tab, *page, active == Some(*page));
+        if tab.w <= 0.0 {
+            continue;
+        }
+        draw_tab(c, *tab, *page, active == Some(*page), highlight.is_none());
     }
     draw_gear(c, layout.gear, settings_open);
     if let Some(clock) = clock {
@@ -135,11 +174,11 @@ pub fn draw(
     }
 }
 
-fn draw_tab(c: &mut impl Canvas, tab: Rect, page: PageKind, active: bool) {
+fn draw_tab(c: &mut impl Canvas, tab: Rect, page: PageKind, active: bool, capsule: bool) {
     let style = TextStyle::body()
         .weight(Weight::Semibold)
         .color(palette::TEXT);
-    if active {
+    if active && capsule {
         c.fill_rrect(tab, TAB_H / 2.0, Color::rgba(255, 255, 255, 36));
     }
     icons::draw(
@@ -279,6 +318,32 @@ mod tests {
         );
         // The gear is a tap target, not a hairline.
         assert!(layout.gear.w >= 24.0 && layout.gear.h >= 24.0);
+    }
+
+    #[test]
+    fn the_prayer_tab_is_hidden_when_its_addon_is_off() {
+        let header = Rect::new(32.0, 6.0, 596.0, 36.0);
+        let hidden = layout_with_prayer(
+            &mut Measurer,
+            header,
+            Some(PageKind::System),
+            Some(&clock()),
+            true,
+            false,
+        );
+        let shown = layout(
+            &mut Measurer,
+            header,
+            Some(PageKind::System),
+            Some(&clock()),
+            true,
+        );
+        let prayer = PageKind::ALL
+            .iter()
+            .position(|page| *page == PageKind::Prayer)
+            .unwrap();
+        assert_eq!(hidden.tabs[prayer].w, 0.0);
+        assert!(shown.tabs[prayer].w > 0.0);
     }
 
     #[test]

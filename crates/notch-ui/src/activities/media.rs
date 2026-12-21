@@ -303,8 +303,8 @@ fn draw_pill_row(
         let (out, fills, width) = fit_line_words(c, &raw_words, &raw_fills, bg_style, max_w);
         want = want.max(width);
         let rows = vec![(0..out.len()).collect::<Vec<usize>>()];
-        let yy = base_cy + rise + 8.0 * expand - 10.0;
-        c.with_alpha(alpha * 0.62 * expand, |c| {
+        let yy = base_cy + rise + 18.0 * expand - 10.0;
+        c.with_alpha(alpha * 0.78 * expand, |c| {
             crate::pages::media::draw_words(
                 c,
                 Rect::new(x0, yy, clip_w.max(width), 20.0),
@@ -332,10 +332,10 @@ fn lyric_line(
     max_w: f32,
 ) -> f32 {
     let style = TextStyle::body().weight(Weight::Semibold);
-    let bg_style = TextStyle::new(11.0).weight(Weight::Medium);
+    let bg_style = TextStyle::new(12.0).weight(Weight::Medium);
     let clip_w = (x1 - x0).max(0.0);
     let expand = ((body.h - H) / (H_TWO - H)).clamp(0.0, 1.0);
-    let base_cy = body.center().y - 8.0 * expand;
+    let base_cy = body.center().y - 9.0 * expand;
     c.clip(Rect::new(x0, body.y, clip_w, body.h));
     if let Some(progress) = view.dots {
         let cx = x0 + clip_w / 2.0;

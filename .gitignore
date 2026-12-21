@@ -4,7 +4,7 @@ target/
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
-!THIRD-PARTY-NOTICES.md
+THIRD-PARTY-NOTICES.md
 !crates/
 !crates/**
 !packaging/
